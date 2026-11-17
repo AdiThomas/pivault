@@ -1,0 +1,48 @@
+{
+  "expo": {
+    "name": "PiVault",
+    "slug": "pivault",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.athoma33.pivault"
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#E6F4FE",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "package": "com.athoma33.pivault"
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-image",
+      "expo-video",
+      "expo-background-task",
+      "expo-sharing",
+      "expo-secure-store",
+      "expo-sqlite",
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "PiVault backs up your photos and videos to your own server.",
+          "savePhotosPermission": "PiVault saves downloaded photos to your library.",
+          "isAccessMediaLocationEnabled": true
+        }
+      ]
+    ],
+    "scheme": "pivault",
+    "experiments": {
+      "typedRoutes": false
+    }
+  }
+}

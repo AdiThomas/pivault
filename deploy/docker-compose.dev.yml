@@ -1,0 +1,14 @@
+# Local development on your PC (no Caddy/Tailscale):
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up api worker postgres redis
+# Then point the app (Expo Go) at http://<your-PC-LAN-IP>:8000
+services:
+  api:
+    ports: ["8000:8000"]
+    volumes:
+      - ./dev-data/storage:/data
+  worker:
+    volumes:
+      - ./dev-data/storage:/data
+  postgres:
+    volumes:
+      - ./dev-data/postgres:/var/lib/postgresql/data

@@ -1,0 +1,14 @@
+# PIVAULT_HOST is your Pi's Tailscale name, e.g. pivault.tail1234.ts.net
+{$PIVAULT_HOST} {
+	encode zstd gzip
+	request_body {
+		max_size 10GB
+	}
+	reverse_proxy api:8000 {
+		# Large uploads from the phone can take a while.
+		transport http {
+			read_timeout 30m
+			write_timeout 30m
+		}
+	}
+}

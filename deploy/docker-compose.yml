@@ -1,0 +1,60 @@
+# PiVault stack. Run from this folder:  docker compose up -d
+name: pivault
+
+x-backend: &backend
+  build: ../backend
+  image: ${PIVAULT_IMAGE:-pivault-api:local}
+  env_file: .env
+  environment:
+    # Built from POSTGRES_PASSWORD so there is exactly one password to set.
+    PIVAULT_DATABASE_URL: postgresql+asyncpg://pivault:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/pivault
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_started }
+  volumes:
+    - ${STORAGE_PATH:-/mnt/storage}:/data
+
+services:
+  api:
+    <<: *backend
+
+  worker:
+    <<: *backend
+    command: ["arq", "app.worker.WorkerSettings"]
+    healthcheck: { disable: true }
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: pivault
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: pivault
+    volumes:
+      # Keep the database on one SSD directly, never on the mergerfs pool or the SD card.
+      - ${POSTGRES_PATH:-/mnt/disk1/postgres}:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pivault"]
+      interval: 10s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "443:443"
+    env_file: .env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      # Lets Caddy fetch the HTTPS certificate for your *.ts.net name from Tailscale.
+      - /var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock
+    depends_on: [api]
+
+volumes:
+  caddy_data:
