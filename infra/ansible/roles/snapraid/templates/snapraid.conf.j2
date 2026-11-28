@@ -1,0 +1,29 @@
+# {{ ansible_managed }}
+# SnapRAID for PiVault: {{ pivault_data_disks | length }} data disks, 1 parity disk.
+
+parity {{ pivault_parity_disk.path }}/snapraid.parity
+
+# The content file lists every file and its checksum. Keep copies on several devices:
+# one per data disk plus one on the SD card.
+content /var/snapraid/snapraid.content
+{% for disk in pivault_data_disks %}
+content {{ disk.path }}/snapraid.content
+{% endfor %}
+
+{% for disk in pivault_data_disks %}
+data {{ disk.name }} {{ disk.path }}/
+{% endfor %}
+
+# Not protected by parity:
+exclude *.unrecoverable
+exclude /lost+found/
+# Live database files change constantly; they are covered by the nightly pg_dump instead.
+exclude /{{ pivault_postgres_path | basename }}/
+# Prometheus and Grafana data (monitoring profile).
+exclude /{{ pivault_monitoring_path | basename }}/
+# Upload scratch space.
+exclude /pivault/tmp/
+exclude *.partial
+
+# Save progress every 100 GB so an interrupted sync does not start from zero.
+autosave 100

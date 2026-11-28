@@ -1,0 +1,26 @@
+---
+# Secrets for PiVault. This example is NOT loaded once the real file exists:
+#   cp group_vars/vault.example.yml group_vars/vault.yml
+#   $EDITOR group_vars/vault.yml
+#   ansible-vault encrypt group_vars/vault.yml
+# vault.yml is git-ignored by default. The playbook refuses to run while a value is CHANGE_ME.
+
+# Letters and digits only (it is placed in a database URL):  openssl rand -hex 24
+vault_postgres_password: CHANGE_ME
+# At least 32 characters:  openssl rand -hex 32
+vault_jwt_secret: CHANGE_ME
+# Password of the first admin account (the email is pivault_admin_email in all.yml).
+vault_admin_password: CHANGE_ME
+
+# Tailscale auth key (admin console > Settings > Keys; one-off, pre-approved). Only used when
+# the Pi is not logged in yet; leave empty if you ran `sudo tailscale up` yourself.
+vault_tailscale_authkey: ""
+
+# restic: one password for every repository in pivault_restic_repos. Losing it loses the backups.
+vault_restic_password: ""
+# Backblaze B2 application key, only for b2: repositories.
+vault_b2_account_id: ""
+vault_b2_account_key: ""
+
+# Grafana admin password, only with pivault_monitoring_enabled: true.
+vault_grafana_password: ""

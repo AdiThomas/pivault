@@ -1,0 +1,42 @@
+---
+# Rebuilds the PiVault host from a fresh Raspberry Pi OS Lite install. See README.md.
+#   ansible-playbook site.yml --ask-vault-pass
+#   ansible-playbook site.yml --ask-vault-pass --tags pivault
+#   ansible-playbook site.yml --ask-vault-pass --check --diff
+- name: Provision PiVault
+  hosts: pivault
+  become: true
+  gather_facts: true
+  vars_files:
+    # First file that exists wins. The example only keeps --syntax-check and CI working; the
+    # pre-task below stops a real run that still has its placeholders.
+    - - group_vars/vault.yml
+      - group_vars/vault.example.yml
+
+  pre_tasks:
+    - name: Check that the secrets were filled in
+      ansible.builtin.assert:
+        that:
+          - pivault_postgres_password is match('^[A-Za-z0-9]{16,}$')
+          - pivault_jwt_secret | length >= 32
+          - pivault_admin_password | length >= 8
+          - pivault_admin_password != 'CHANGE_ME'
+        fail_msg: >-
+          Secrets are missing or too weak. Copy group_vars/vault.example.yml to
+          group_vars/vault.yml, fill it in (postgres password: 16+ letters/digits, JWT secret:
+          32+ characters, admin password: 8+ characters) and encrypt it with ansible-vault.
+        quiet: true
+      no_log: true
+      tags: [always]
+
+  roles:
+    - { role: base, tags: [base] }
+    - { role: disks, tags: [disks] }
+    - { role: snapraid, tags: [snapraid] }
+    - { role: docker, tags: [docker] }
+    - { role: tailscale, tags: [tailscale] }
+    - { role: pi_agent, tags: [pi_agent] }
+    - { role: pivault, tags: [pivault] }
+    - role: monitoring
+      tags: [monitoring]
+      when: pivault_monitoring_enabled | bool

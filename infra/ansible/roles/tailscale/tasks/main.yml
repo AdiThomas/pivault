@@ -1,0 +1,82 @@
+---
+# Tailscale from the official apt repository. Remote access to PiVault is Tailscale only.
+#
+# One step cannot be automated: in the Tailscale admin console (DNS page) enable MagicDNS and
+# HTTPS Certificates, otherwise Caddy cannot get a certificate for the *.ts.net name.
+
+- name: Download the Tailscale apt signing key
+  ansible.builtin.get_url:
+    url: "https://pkgs.tailscale.com/stable/debian/{{ ansible_facts['distribution_release'] }}.noarmor.gpg"
+    dest: /usr/share/keyrings/tailscale-archive-keyring.gpg
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Add the Tailscale apt repository
+  ansible.builtin.apt_repository:
+    repo: >-
+      deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg]
+      https://pkgs.tailscale.com/stable/debian {{ ansible_facts['distribution_release'] }} main
+    filename: tailscale
+    state: present
+    update_cache: true
+
+- name: Install Tailscale
+  ansible.builtin.apt:
+    name: tailscale
+    state: present
+
+- name: Enable and start tailscaled
+  ansible.builtin.systemd_service:
+    name: tailscaled
+    enabled: true
+    state: started
+
+- name: Read the Tailscale state
+  ansible.builtin.command:
+    argv: [tailscale, status, --json]
+  register: tailscale_status_before
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Work out whether this machine is logged in
+  ansible.builtin.set_fact:
+    tailscale_logged_in: >-
+      {{ tailscale_status_before.rc == 0
+         and (tailscale_status_before.stdout | from_json).BackendState | default('') == 'Running' }}
+
+- name: Stop if there is no way to log in
+  ansible.builtin.assert:
+    that: pivault_tailscale_authkey | length > 0
+    fail_msg: >-
+      Tailscale is not logged in and vault_tailscale_authkey is empty. Either put an auth key in
+      group_vars/vault.yml or run `sudo tailscale up` on the Pi once, then re-run the playbook.
+    quiet: true
+  when: not tailscale_logged_in
+
+- name: Log in to the tailnet
+  ansible.builtin.command:
+    argv:
+      - tailscale
+      - up
+      - "--auth-key={{ pivault_tailscale_authkey }}"
+      - "--hostname={{ pivault_tailscale_hostname }}"
+  when: not tailscale_logged_in
+  changed_when: true
+  no_log: true
+
+- name: Read the Tailscale state again
+  ansible.builtin.command:
+    argv: [tailscale, status, --json]
+  register: tailscale_status_after
+  changed_when: false
+  check_mode: false
+
+- name: Remind about HTTPS certificates when the tailnet has them switched off
+  ansible.builtin.debug:
+    msg: >-
+      HTTPS certificates are not enabled for this tailnet. Open the Tailscale admin console,
+      DNS page, and enable MagicDNS and HTTPS Certificates; Caddy cannot serve
+      https://<name>.ts.net until then.
+  when: (tailscale_status_after.stdout | from_json).CertDomains | default([], true) | length == 0

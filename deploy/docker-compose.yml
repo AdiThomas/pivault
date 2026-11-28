@@ -1,28 +1,73 @@
-# PiVault stack. Run from this folder:  docker compose up -d
+# PiVault stack. Run from this folder:
+#   docker compose up -d                          # app only
+#   docker compose --profile monitoring up -d     # + Prometheus, node-exporter, Grafana
+# (or set COMPOSE_PROFILES=monitoring in .env so every plain `docker compose` command includes it)
+#
+# Memory limits are sized for a Raspberry Pi 5 with 8 GB. On Raspberry Pi OS they only take effect
+# once the memory cgroup is enabled (cgroup_enable=memory in /boot/firmware/cmdline.txt; the
+# Ansible `docker` role does this).
 name: pivault
+
+# Container logs live on the SD card: cap them. 3 x 10 MB per service.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-backend-env: &backend-env
+  # Built from POSTGRES_PASSWORD so there is exactly one password to set.
+  PIVAULT_DATABASE_URL: postgresql+asyncpg://pivault:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/pivault
 
 x-backend: &backend
   build: ../backend
   image: ${PIVAULT_IMAGE:-pivault-api:local}
-  env_file: .env
-  environment:
-    # Built from POSTGRES_PASSWORD so there is exactly one password to set.
-    PIVAULT_DATABASE_URL: postgresql+asyncpg://pivault:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/pivault
+  # PIVAULT_ENV_FILE only exists so CI can validate this file without a real .env.
+  env_file: ${PIVAULT_ENV_FILE:-.env}
   restart: unless-stopped
   depends_on:
     postgres: { condition: service_healthy }
-    redis: { condition: service_started }
-  volumes:
-    - ${STORAGE_PATH:-/mnt/storage}:/data
+    redis: { condition: service_healthy }
+  logging: *logging
 
 services:
   api:
     <<: *backend
+    environment:
+      <<: *backend-env
+      # The API container applies database migrations before it starts serving.
+      PIVAULT_RUN_MIGRATIONS: "true"
+      PIVAULT_AGENT_SOCKET: /run/pivault-agent/agent.sock
+    volumes:
+      - ${STORAGE_PATH:-/mnt/storage}:/data
+      # Unix socket of the host pi-agent (root:pivault 0660). Only the API gets it.
+      - /run/pivault-agent:/run/pivault-agent
+    # Supplementary group = the host `pivault` group that owns the agent socket.
+    group_add: ["${PIVAULT_AGENT_GID:-1500}"]
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/api/health', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 90s # first start runs migrations
 
   worker:
     <<: *backend
     command: ["arq", "app.worker.WorkerSettings"]
-    healthcheck: { disable: true }
+    environment:
+      <<: *backend-env
+      PIVAULT_RUN_MIGRATIONS: "false"
+    volumes:
+      - ${STORAGE_PATH:-/mnt/storage}:/data
+    mem_limit: 1536m
+    healthcheck:
+      # ARQ writes a heartbeat key to Redis; --check exits non-zero when it is missing.
+      test: ["CMD", "arq", "--check", "app.worker.WorkerSettings"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
   postgres:
     image: postgres:16-alpine
@@ -34,27 +79,150 @@ services:
     volumes:
       # Keep the database on one SSD directly, never on the mergerfs pool or the SD card.
       - ${POSTGRES_PATH:-/mnt/disk1/postgres}:/var/lib/postgresql/data
+    shm_size: 128m
+    mem_limit: 1g
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U pivault"]
+      test: ["CMD-SHELL", "pg_isready -U pivault -d pivault"]
       interval: 10s
+      timeout: 5s
       retries: 5
+      start_period: 20s
+    logging: *logging
 
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    # Stay under the container limit; never evict queued jobs.
+    command: ["redis-server", "--maxmemory", "200mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis_data:/data
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    logging: *logging
 
   caddy:
     image: caddy:2
     restart: unless-stopped
     ports:
-      - "443:443"
-    env_file: .env
+      # Docker publishes ports past ufw. Set PIVAULT_BIND_ADDR to the Pi's Tailscale IP to keep
+      # 443 off the LAN (see .env.example for the trade-off).
+      - "${PIVAULT_BIND_ADDR:-0.0.0.0}:443:443"
+    env_file: ${PIVAULT_ENV_FILE:-.env}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Built web app (web/dist), served at /.
+      - ../web/dist:/srv/web:ro
       - caddy_data:/data
+      - caddy_config:/config
       # Lets Caddy fetch the HTTPS certificate for your *.ts.net name from Tailscale.
       - /var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock
-    depends_on: [api]
+    depends_on:
+      api: { condition: service_healthy }
+    mem_limit: 256m
+    healthcheck:
+      # Caddy's admin API listens on localhost:2019 inside the container.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+
+  # ---- optional: --profile monitoring -------------------------------------------------------
+  prometheus:
+    profiles: [monitoring]
+    image: prom/prometheus:v3.1.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --storage.tsdb.retention.size=4GB
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # On an SSD, not a named volume: named volumes live on the SD card. Owner must be uid 65534.
+      - ${MONITORING_PATH:-/mnt/disk1/monitoring}/prometheus:/prometheus
+    depends_on: [api, node-exporter]
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/healthy"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging: *logging
+
+  node-exporter:
+    profiles: [monitoring]
+    image: prom/node-exporter:v1.8.2
+    restart: unless-stopped
+    # Host metrics through read-only mounts. It stays on the Compose network (no published
+    # port), so the network collectors would describe the container, not the Pi: disabled.
+    pid: host
+    command:
+      - --path.rootfs=/host
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|var/lib/docker/.+)($$|/)
+      - --no-collector.netdev
+      - --no-collector.netclass
+      - --no-collector.wifi
+    volumes:
+      - /:/host:ro,rslave
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9100/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging: *logging
+
+  grafana:
+    profiles: [monitoring]
+    image: grafana/grafana:11.4.0
+    restart: unless-stopped
+    # Refuse to start with Grafana's default admin/admin when GRAFANA_PASSWORD is not set.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$$GF_SECURITY_ADMIN_PASSWORD" ]; then
+          echo "GRAFANA_PASSWORD is not set in deploy/.env; refusing to start." >&2
+          exit 1
+        fi
+        exec /run.sh
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-}
+      GF_SERVER_ROOT_URL: https://${PIVAULT_HOST:-localhost}:8443/
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/pivault.json
+    ports:
+      # Loopback only. Reach it over the tailnet with:
+      #   sudo tailscale serve --bg --https=8443 http://127.0.0.1:3000
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      # Owner must be uid 472.
+      - ${MONITORING_PATH:-/mnt/disk1/monitoring}/grafana:/var/lib/grafana
+    depends_on: [prometheus]
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging: *logging
 
 volumes:
   caddy_data:
+  caddy_config:
+  redis_data:

@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+[Unit]
+Description=PiVault weekly SnapRAID scrub
+Documentation=file://{{ pivault_dir }}/scripts/snapraid-scrub.sh
+ConditionPathExists={{ pivault_dir }}/scripts/snapraid-scrub.sh
+RequiresMountsFor={{ pivault_pool_path }} {{ pivault_parity_disk.path }}
+
+[Service]
+Type=oneshot
+ExecStart={{ pivault_dir }}/scripts/snapraid-scrub.sh
+Nice=10
+IOSchedulingClass=idle

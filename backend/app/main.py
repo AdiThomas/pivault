@@ -1,13 +1,15 @@
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from sqlalchemy import select
 
+from app import metrics
 from app.config import get_settings
 from app.db import Base, SessionLocal, engine
 from app.models import User
-from app.routers import assets, auth, folders, system
+from app.routers import assets, auth, folders, system, uploads
 from app.security import hash_password
 
 log = logging.getLogger("pivault")
@@ -26,7 +28,7 @@ async def _bootstrap_admin() -> None:
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     s = get_settings()
     if s.jwt_secret == "change-me" or len(s.jwt_secret) < 32:
         raise RuntimeError(
@@ -34,9 +36,11 @@ async def lifespan(app: FastAPI):
             "(generate one with: openssl rand -hex 32)"
         )
     s.storage_root.mkdir(parents=True, exist_ok=True)
-    # Starter shortcut: create tables directly. Switch to Alembic migrations in phase 2.
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    # Production gets its schema from Alembic (entrypoint.sh runs `alembic upgrade head`).
+    # Tests and the dev compose opt in to creating tables straight from the models.
+    if s.auto_create_tables:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
     await _bootstrap_admin()
 
     app.state.arq = None
@@ -54,4 +58,10 @@ app = FastAPI(title="PiVault API", version="0.1.0", lifespan=lifespan)
 app.include_router(system.router)
 app.include_router(auth.router)
 app.include_router(assets.router)
+app.include_router(assets.trash_router)
+app.include_router(assets.search_router)
 app.include_router(folders.router)
+app.include_router(uploads.router)
+app.include_router(metrics.router)
+app.add_middleware(uploads.TusHeaderMiddleware)
+app.add_middleware(metrics.MetricsMiddleware)  # added last = outermost: times everything

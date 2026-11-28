@@ -1,14 +1,29 @@
-# Local development on your PC (no Caddy/Tailscale):
-#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up api worker postgres redis
-# Then point the app (Expo Go) at http://<your-PC-LAN-IP>:8000
+# Local development on your PC (no Caddy, no Tailscale, no pi-agent):
+#   cp .env.example .env    # fill in POSTGRES_PASSWORD, PIVAULT_JWT_SECRET, admin email/password
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build api worker postgres redis
+# API docs: http://localhost:8000/docs. Point Expo Go at http://<your-PC-LAN-IP>:8000
+#
+# `!override` replaces a list from docker-compose.yml instead of merging into it, and `!reset`
+# drops a value. Both need Docker Compose 2.24 or newer.
 services:
   api:
     ports: ["8000:8000"]
-    volumes:
+    environment:
+      PIVAULT_AGENT_FAKE: "true" # canned Pi stats instead of the host agent socket
+      PIVAULT_AUTO_CREATE_TABLES: "true"
+      PIVAULT_COOKIE_SECURE: "false" # plain http on localhost
+    # Only the storage dir: /run/pivault-agent does not exist on a PC.
+    volumes: !override
       - ./dev-data/storage:/data
+    group_add: !reset []
+    mem_limit: !reset null
   worker:
-    volumes:
+    environment:
+      PIVAULT_AUTO_CREATE_TABLES: "true"
+    volumes: !override
       - ./dev-data/storage:/data
+    mem_limit: !reset null
   postgres:
-    volumes:
+    volumes: !override
       - ./dev-data/postgres:/var/lib/postgresql/data
+    mem_limit: !reset null

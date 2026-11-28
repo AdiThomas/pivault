@@ -1,31 +1,40 @@
 import base64
-import mimetypes
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
-from sqlalchemy import and_, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import ColumnElement, and_, func, or_, select
+from sqlalchemy.orm import InstrumentedAttribute
 
 from app import jobs, storage
 from app.deps import DB, CurrentUser
-from app.models import Asset, AssetKind, AssetStatus, Device, Folder, utcnow
-from app.schemas import AssetOut, AssetPage, CheckIn, CheckOut, UploadResult
+from app.ingest import ingest_file, owned_device, owned_folder
+from app.models import Asset, AssetKind, AssetStatus, utcnow
+from app.schemas import (
+    AssetOut,
+    AssetPage,
+    AssetPatch,
+    BulkFailure,
+    BulkIn,
+    BulkOut,
+    CheckIn,
+    CheckOut,
+    MapPoint,
+    UploadResult,
+    YearGroup,
+)
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
+trash_router = APIRouter(prefix="/api/trash", tags=["trash"])
+search_router = APIRouter(prefix="/api/search", tags=["search"])
+
+MAP_CAP = 5000
+ON_THIS_DAY_CAP = 500
 
 
 # ---------- helpers ----------
-
-
-def _kind_for(mime: str) -> AssetKind:
-    if mime.startswith("image/"):
-        return AssetKind.photo
-    if mime.startswith("video/"):
-        return AssetKind.video
-    return AssetKind.file
 
 
 def _encode_cursor(sort_at: datetime, asset_id: uuid.UUID) -> str:
@@ -40,18 +49,69 @@ def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Bad cursor") from exc
 
 
-async def _owned_asset(db: DB, user_id: uuid.UUID, asset_id: uuid.UUID) -> Asset:
+async def _page(
+    db: DB,
+    conditions: list[ColumnElement[bool]],
+    order_col: InstrumentedAttribute[datetime] | InstrumentedAttribute[datetime | None],
+    cursor: str | None,
+    limit: int,
+) -> AssetPage:
+    """Keyset pagination, newest first, on (order_col, id)."""
+    q = select(Asset).where(*conditions)
+    if cursor:
+        c_at, c_id = _decode_cursor(cursor)
+        q = q.where(or_(order_col < c_at, and_(order_col == c_at, Asset.id < c_id)))
+    rows = list(await db.scalars(q.order_by(order_col.desc(), Asset.id.desc()).limit(limit + 1)))
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    next_cursor = None
+    if has_more:
+        last = rows[-1]
+        key = last.deleted_at if order_col is Asset.deleted_at else last.sort_at
+        assert key is not None
+        next_cursor = _encode_cursor(key, last.id)
+    return AssetPage(items=[AssetOut.model_validate(a) for a in rows], next_cursor=next_cursor)
+
+
+async def _owned_asset(
+    db: DB, user_id: uuid.UUID, asset_id: uuid.UUID, *, include_trashed: bool = False
+) -> Asset:
     asset = await db.get(Asset, asset_id)
-    if asset is None or asset.owner_id != user_id or asset.deleted_at is not None:
+    if (
+        asset is None
+        or asset.owner_id != user_id
+        or (asset.deleted_at is not None and not include_trashed)
+    ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Asset not found")
     return asset
 
 
-async def _owned_device(db: DB, user_id: uuid.UUID, device_id: uuid.UUID) -> Device:
-    device = await db.get(Device, device_id)
-    if device is None or device.user_id != user_id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
-    return device
+def _to_utc(value: datetime) -> datetime:
+    """Naive input is taken as UTC. SQLite compares stored UTC wall time, so always convert."""
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _bbox_conditions(bbox: str) -> list[ColumnElement[bool]]:
+    """Parse "minLon,minLat,maxLon,maxLat". minLon > maxLon means the box crosses 180°."""
+    try:
+        min_lon, min_lat, max_lon, max_lat = (float(part) for part in bbox.split(","))
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "bbox must be minLon,minLat,maxLon,maxLat"
+        ) from exc
+    ok = (
+        -180 <= min_lon <= 180
+        and -180 <= max_lon <= 180
+        and -90 <= min_lat <= max_lat <= 90  # also rejects NaN
+    )
+    if not ok:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "bbox out of range")
+    lon_ok = (
+        and_(Asset.lon >= min_lon, Asset.lon <= max_lon)
+        if min_lon <= max_lon
+        else or_(Asset.lon >= min_lon, Asset.lon <= max_lon)
+    )
+    return [Asset.lat.is_not(None), Asset.lat >= min_lat, Asset.lat <= max_lat, lon_ok]
 
 
 # ---------- backup ----------
@@ -60,7 +120,7 @@ async def _owned_device(db: DB, user_id: uuid.UUID, device_id: uuid.UUID) -> Dev
 @router.post("/check", response_model=CheckOut)
 async def check_missing(body: CheckIn, user: CurrentUser, db: DB) -> CheckOut:
     """Phone sends local photo IDs; server answers which ones it still needs."""
-    device = await _owned_device(db, user.id, body.device_id)
+    device = await owned_device(db, user.id, body.device_id)
     device.last_seen_at = utcnow()
     have = set(
         await db.scalars(
@@ -85,74 +145,170 @@ async def upload(
     folder_id: Annotated[uuid.UUID | None, Form()] = None,
 ) -> UploadResult:
     if device_id:
-        await _owned_device(db, user.id, device_id)
+        await owned_device(db, user.id, device_id)
     if folder_id:
-        folder = await db.get(Folder, folder_id)
-        if folder is None or folder.owner_id != user.id:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Folder not found")
-
-    filename = file.filename or "upload"
-    mime = file.content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
-    if mime == "application/octet-stream":
-        mime = mimetypes.guess_type(filename)[0] or mime
+        await owned_folder(db, user.id, folder_id)
 
     tmp_path, sha256, size = await storage.save_upload_to_temp(file)
-
-    existing = await db.scalar(
-        select(Asset).where(Asset.owner_id == user.id, Asset.sha256 == sha256)
-    )
-    if existing:
-        tmp_path.unlink(missing_ok=True)
-        if existing.deleted_at is not None:  # re-uploading something in the trash restores it
-            existing.deleted_at = None
-            await db.commit()
-        return UploadResult(asset=AssetOut.model_validate(existing), duplicate=True)
-
-    asset_id = uuid.uuid4()
-    when = created_at or datetime.now(UTC)
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=UTC)
-    rel = storage.commit_original(tmp_path, asset_id, filename, when)
-    asset = Asset(
-        id=asset_id,
+    asset, duplicate = await ingest_file(
+        db,
+        request.app.state.arq,
         owner_id=user.id,
-        folder_id=folder_id,
+        tmp_path=tmp_path,
+        sha256=sha256,
+        size=size,
+        filename=file.filename or "upload",
+        declared_mime=file.content_type,
         device_id=device_id,
         device_asset_id=device_asset_id,
-        kind=_kind_for(mime),
-        status=AssetStatus.processing,
-        original_name=filename[:255],
-        mime=mime,
-        size_bytes=size,
-        sha256=sha256,
-        storage_path=rel,
-        sort_at=when,
+        created_at=created_at,
+        folder_id=folder_id,
     )
-    if asset.kind is AssetKind.file:
-        asset.status = AssetStatus.ready
-    db.add(asset)
-    try:
-        await db.commit()
-    except IntegrityError:
-        # Lost a race with a parallel upload of the same file, or same phone ID re-sent.
-        await db.rollback()
-        storage.abs_path(rel).unlink(missing_ok=True)
-        dup = await db.scalar(
-            select(Asset).where(
-                or_(
-                    and_(Asset.owner_id == user.id, Asset.sha256 == sha256),
-                    and_(Asset.device_id == device_id, Asset.device_asset_id == device_asset_id),
-                )
-            )
-        )
-        if dup is None:
-            raise
-        return UploadResult(asset=AssetOut.model_validate(dup), duplicate=True)
+    return UploadResult(asset=AssetOut.model_validate(asset), duplicate=duplicate)
 
-    if asset.kind is not AssetKind.file:
-        await jobs.enqueue_processing(request.app.state.arq, asset.id)
-        await db.refresh(asset)
-    return UploadResult(asset=AssetOut.model_validate(asset), duplicate=False)
+
+# ---------- bulk ----------
+
+
+@router.post("/bulk", response_model=BulkOut)
+async def bulk(body: BulkIn, user: CurrentUser, db: DB) -> BulkOut:
+    """Apply one action to many assets. Each id succeeds or fails on its own."""
+    if body.action == "move" and body.folder_id is not None:
+        await owned_folder(db, user.id, body.folder_id)
+    ids = list(dict.fromkeys(body.ids))  # drop repeats, keep order
+    rows = await db.scalars(select(Asset).where(Asset.owner_id == user.id, Asset.id.in_(ids)))
+    found = {a.id: a for a in rows}
+    failed: list[BulkFailure] = []
+    done: list[Asset] = []
+    now = utcnow()
+    for asset_id in ids:
+        asset = found.get(asset_id)
+        if asset is None:  # includes other people's assets: never reveal they exist
+            failed.append(BulkFailure(id=asset_id, reason="not_found"))
+            continue
+        if body.action == "delete":
+            if asset.deleted_at is None:
+                asset.deleted_at = now
+        elif body.action == "restore":
+            asset.deleted_at = None
+        elif body.action == "move":
+            if asset.deleted_at is not None:
+                failed.append(BulkFailure(id=asset_id, reason="in_trash"))
+                continue
+            asset.folder_id = body.folder_id
+        done.append(asset)
+    if body.action == "purge":
+        await jobs.purge_assets(db, done)
+    else:
+        await db.commit()
+    return BulkOut(ok=len(done), failed=failed)
+
+
+# ---------- discovery (static paths: must stay above /{asset_id}) ----------
+
+
+@router.get("/on-this-day", response_model=list[YearGroup])
+async def on_this_day(
+    user: CurrentUser, db: DB, day: Annotated[date | None, Query(alias="date")] = None
+) -> list[YearGroup]:
+    """Photos and videos from this calendar day in earlier years, newest year first.
+
+    Built from plain range comparisons (one UTC day per earlier year) instead of
+    EXTRACT/strftime, so the same SQL runs on Postgres and SQLite and uses the timeline index.
+    """
+    day = day or datetime.now(UTC).date()
+    base = [
+        Asset.owner_id == user.id,
+        Asset.deleted_at.is_(None),
+        Asset.kind.in_([AssetKind.photo, AssetKind.video]),
+    ]
+    oldest = await db.scalar(select(func.min(Asset.sort_at)).where(*base))
+    if oldest is None:
+        return []
+    ranges: list[ColumnElement[bool]] = []
+    for year in range(day.year - 1, max(oldest.year, day.year - 100, 1) - 1, -1):
+        try:
+            start = datetime(year, day.month, day.day, tzinfo=UTC)
+        except ValueError:  # 29 February in a non-leap year
+            continue
+        end = start.replace(hour=23, minute=59, second=59, microsecond=999999)
+        ranges.append(and_(Asset.sort_at >= start, Asset.sort_at <= end))
+    if not ranges:
+        return []
+    rows = await db.scalars(
+        select(Asset)
+        .where(*base, or_(*ranges))
+        .order_by(Asset.sort_at.desc(), Asset.id.desc())
+        .limit(ON_THIS_DAY_CAP)
+    )
+    groups: dict[int, list[AssetOut]] = {}
+    for asset in rows:
+        groups.setdefault(asset.sort_at.year, []).append(AssetOut.model_validate(asset))
+    return [YearGroup(year=year, items=items) for year, items in groups.items()]
+
+
+@router.get("/map", response_model=list[MapPoint])
+async def map_points(user: CurrentUser, db: DB, bbox: str | None = None) -> list[MapPoint]:
+    """Coordinates of ready assets that have GPS, newest first, capped at 5000."""
+    conditions = [
+        Asset.owner_id == user.id,
+        Asset.deleted_at.is_(None),
+        Asset.status == AssetStatus.ready,
+        Asset.lat.is_not(None),
+        Asset.lon.is_not(None),
+    ]
+    if bbox is not None:
+        conditions += _bbox_conditions(bbox)
+    rows = await db.execute(
+        select(Asset.id, Asset.lat, Asset.lon)
+        .where(*conditions)
+        .order_by(Asset.sort_at.desc(), Asset.id.desc())
+        .limit(MAP_CAP)
+    )
+    return [MapPoint(id=i, lat=lat, lon=lon) for i, lat, lon in rows]
+
+
+@search_router.get("", response_model=AssetPage)
+async def search(
+    user: CurrentUser,
+    db: DB,
+    q: Annotated[str | None, Query(max_length=255)] = None,
+    from_: Annotated[datetime | None, Query(alias="from")] = None,
+    to: datetime | None = None,
+    kind: AssetKind | None = None,
+    bbox: str | None = None,
+    cursor: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+) -> AssetPage:
+    q = q.strip() if q else None
+    if not (q or from_ or to or kind or bbox):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Give at least one search filter")
+    conditions: list[ColumnElement[bool]] = [Asset.owner_id == user.id, Asset.deleted_at.is_(None)]
+    if q:
+        # lower() + LIKE behaves the same on Postgres and SQLite (ILIKE is Postgres only);
+        # autoescape keeps % and _ in the query literal.
+        conditions.append(func.lower(Asset.original_name).contains(q.lower(), autoescape=True))
+    if from_:
+        conditions.append(Asset.sort_at >= _to_utc(from_))
+    if to:
+        conditions.append(Asset.sort_at <= _to_utc(to))
+    if kind:
+        conditions.append(Asset.kind == kind)
+    if bbox:
+        conditions += _bbox_conditions(bbox)
+    return await _page(db, conditions, Asset.sort_at, cursor, limit)
+
+
+@trash_router.get("", response_model=AssetPage)
+async def list_trash(
+    user: CurrentUser,
+    db: DB,
+    cursor: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+) -> AssetPage:
+    """Soft-deleted assets, most recently deleted first."""
+    conditions = [Asset.owner_id == user.id, Asset.deleted_at.is_not(None)]
+    return await _page(db, conditions, Asset.deleted_at, cursor, limit)
 
 
 # ---------- browse ----------
@@ -169,25 +325,19 @@ async def list_assets(
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
 ) -> AssetPage:
     """Default (no filters) = the photo timeline: photos and videos not filed in a folder."""
-    q = select(Asset).where(Asset.owner_id == user.id, Asset.deleted_at.is_(None))
+    conditions: list[ColumnElement[bool]] = [Asset.owner_id == user.id, Asset.deleted_at.is_(None)]
     if folder_id:
-        q = q.where(Asset.folder_id == folder_id)
+        conditions.append(Asset.folder_id == folder_id)
     elif kind:
-        q = q.where(Asset.kind == kind)
+        conditions.append(Asset.kind == kind)
         if root_only:
-            q = q.where(Asset.folder_id.is_(None))
+            conditions.append(Asset.folder_id.is_(None))
     else:
-        q = q.where(Asset.kind.in_([AssetKind.photo, AssetKind.video]), Asset.folder_id.is_(None))
-    if cursor:
-        c_at, c_id = _decode_cursor(cursor)
-        q = q.where(or_(Asset.sort_at < c_at, and_(Asset.sort_at == c_at, Asset.id < c_id)))
-    q = q.order_by(Asset.sort_at.desc(), Asset.id.desc()).limit(limit + 1)
-
-    rows = list(await db.scalars(q))
-    has_more = len(rows) > limit
-    rows = rows[:limit]
-    next_cursor = _encode_cursor(rows[-1].sort_at, rows[-1].id) if has_more else None
-    return AssetPage(items=[AssetOut.model_validate(a) for a in rows], next_cursor=next_cursor)
+        conditions += [
+            Asset.kind.in_([AssetKind.photo, AssetKind.video]),
+            Asset.folder_id.is_(None),
+        ]
+    return await _page(db, conditions, Asset.sort_at, cursor, limit)
 
 
 @router.get("/{asset_id}", response_model=AssetOut)
@@ -225,9 +375,41 @@ async def original(asset_id: uuid.UUID, user: CurrentUser, db: DB) -> FileRespon
     )
 
 
-@router.delete("/{asset_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_asset(asset_id: uuid.UUID, user: CurrentUser, db: DB) -> None:
-    """Soft delete: the file stays on disk for 30 days (purge job comes in phase 3)."""
+@router.patch("/{asset_id}", response_model=AssetOut)
+async def patch_asset(asset_id: uuid.UUID, body: AssetPatch, user: CurrentUser, db: DB) -> Asset:
+    """Rename and/or move. `"folder_id": null` moves to the root; leaving it out keeps it."""
     asset = await _owned_asset(db, user.id, asset_id)
+    if body.original_name is not None:
+        asset.original_name = body.original_name  # display name only, never a disk path
+    if "folder_id" in body.model_fields_set:
+        if body.folder_id is not None:
+            await owned_folder(db, user.id, body.folder_id)
+        asset.folder_id = body.folder_id
+    await db.commit()
+    return asset
+
+
+@router.post("/{asset_id}/restore", response_model=AssetOut)
+async def restore_asset(asset_id: uuid.UUID, user: CurrentUser, db: DB) -> Asset:
+    """Take an asset out of the trash. Restoring one that is not trashed is a no-op."""
+    asset = await _owned_asset(db, user.id, asset_id, include_trashed=True)
+    asset.deleted_at = None
+    await db.commit()
+    return asset
+
+
+@router.delete("/{asset_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_asset(
+    asset_id: uuid.UUID, user: CurrentUser, db: DB, permanent: bool = False
+) -> None:
+    """Soft delete: the file stays on disk until the daily purge removes it after 30 days.
+
+    `?permanent=true` removes the row, the original and the thumbnails right away, and also
+    works on items already in the trash.
+    """
+    asset = await _owned_asset(db, user.id, asset_id, include_trashed=permanent)
+    if permanent:
+        await jobs.purge_assets(db, [asset])
+        return
     asset.deleted_at = utcnow()
     await db.commit()

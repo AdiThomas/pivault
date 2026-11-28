@@ -1,0 +1,5 @@
+# Local, per-owner files. The examples next to them are committed.
+inventory.ini
+group_vars/vault.yml
+.vault-pass
+*.retry

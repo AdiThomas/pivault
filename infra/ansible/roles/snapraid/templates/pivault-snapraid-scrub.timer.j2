@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Run the PiVault SnapRAID scrub every week
+
+[Timer]
+OnCalendar={{ pivault_scrub_calendar }}
+Persistent=true
+
+[Install]
+WantedBy=timers.target

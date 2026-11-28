@@ -1,0 +1,46 @@
+---
+# SnapRAID: 2 data disks + 1 parity. The nightly `snapraid sync` is NOT scheduled here: it runs
+# inside scripts/backup.sh (guarded by `snapraid diff`), so it exists in exactly one place.
+# This role only schedules the weekly scrub.
+
+- name: Install SnapRAID
+  ansible.builtin.apt:
+    name: snapraid
+    state: present
+
+- name: Create the directory for the content file kept on the SD card
+  ansible.builtin.file:
+    path: /var/snapraid
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write snapraid.conf
+  ansible.builtin.template:
+    src: snapraid.conf.j2
+    dest: /etc/snapraid.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the weekly scrub service and timer
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - pivault-snapraid-scrub.service
+    - pivault-snapraid-scrub.timer
+  notify: Reload systemd for snapraid
+
+- name: Apply unit changes before enabling the timer
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable the weekly scrub timer
+  ansible.builtin.systemd_service:
+    name: pivault-snapraid-scrub.timer
+    enabled: true
+    state: started

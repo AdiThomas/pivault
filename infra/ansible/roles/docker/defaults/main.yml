@@ -1,0 +1,6 @@
+---
+docker_apt_arch:
+  aarch64: arm64
+  x86_64: amd64
+docker_enable_memory_cgroup: true
+docker_cmdline_path: /boot/firmware/cmdline.txt

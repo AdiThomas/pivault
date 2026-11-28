@@ -1,0 +1,78 @@
+---
+# Non-secret settings for the PiVault host. Secrets live in group_vars/vault.yml
+# (see vault.example.yml); the vault_* names below point at them.
+
+# ---- host --------------------------------------------------------------------------------------
+# Login user created by Raspberry Pi Imager. Owns /opt/pivault and joins the docker group.
+pivault_user: "{{ ansible_user }}"
+pivault_timezone: America/Toronto
+# Only this network may reach SSH on the LAN side. Everything arriving on tailscale0 is allowed.
+pivault_lan_cidr: 192.168.1.0/24
+pivault_journald_max_use: 200M
+
+# ---- disks -------------------------------------------------------------------------------------
+# Filesystem UUIDs from `lsblk -f` (README: "Find the disk UUIDs"). The playbook refuses to run
+# while a REPLACE-... placeholder is left, or when a UUID is not attached to the Pi.
+pivault_data_disks:
+  - { name: d1, path: /mnt/disk1, uuid: REPLACE-WITH-UUID-OF-DISK1 }
+  - { name: d2, path: /mnt/disk2, uuid: REPLACE-WITH-UUID-OF-DISK2 }
+pivault_parity_disk: { path: /mnt/parity1, uuid: REPLACE-WITH-UUID-OF-PARITY1 }
+pivault_disk_fstype: ext4
+pivault_disk_mount_opts: defaults,noatime,nofail,x-systemd.device-timeout=15s
+
+# mergerfs pool over the data disks.
+pivault_pool_path: /mnt/storage
+# mfs: new files go to the disk with the most free space. cache.files=off + dropcacheonclose keep
+# the Pi's RAM for the applications; moveonenospc retries a write on the other disk when one
+# fills up; minfreespace keeps headroom on each disk (and for SnapRAID parity overhead).
+pivault_mergerfs_opts: >-
+  allow_other,use_ino,cache.files=off,dropcacheonclose=true,category.create=mfs,moveonenospc=true,minfreespace=10G,fsname=mergerfs
+
+# Postgres lives directly on the first data disk, outside the pool and outside SnapRAID.
+pivault_postgres_path: /mnt/disk1/postgres
+pivault_monitoring_path: /mnt/disk1/monitoring
+# uid/gid of the `pivault` user inside the backend image.
+pivault_app_uid: 1000
+pivault_app_gid: 1000
+
+# ---- application -------------------------------------------------------------------------------
+pivault_repo_url: https://github.com/CHANGE-ME/pivault.git
+pivault_dir: /opt/pivault
+# Git tag/branch/commit to check out. Empty = `main` on the first run, afterwards leave the
+# checkout alone (the GitHub deploy job moves it). Pin with: -e pivault_version=v1.2.0
+pivault_version: ""
+# Image for api + worker. Empty = keep PIVAULT_IMAGE already in deploy/.env (the deploy job
+# writes it), or pivault_default_image on the first run.
+pivault_image: ""
+pivault_default_image: ghcr.io/change-me/pivault-api:latest
+# Empty = ask tailscaled for this machine's MagicDNS name (pivault.<tailnet>.ts.net).
+pivault_host: ""
+pivault_tailscale_hostname: "{{ inventory_hostname }}"
+pivault_admin_email: you@example.com
+# Address 443 is published on; see deploy/.env.example before changing it.
+pivault_bind_addr: 0.0.0.0
+
+# Group that owns the pi-agent socket. The api container joins it by number, so it is fixed.
+pivault_agent_gid: 1500
+
+# ---- backups -----------------------------------------------------------------------------------
+# restic repositories, e.g. ["b2:my-bucket:pivault", "/mnt/usb-backup/restic"]. Empty = the
+# nightly job only dumps the database and syncs SnapRAID (and says so in its status).
+pivault_restic_repos: []
+pivault_backup_time: "02:30"
+pivault_snapraid_delete_threshold: 50
+pivault_scrub_calendar: "Sun *-*-* 04:30:00"
+
+# ---- monitoring (optional role) ----------------------------------------------------------------
+pivault_monitoring_enabled: false
+pivault_grafana_https_port: 8443
+
+# ---- secrets (Ansible Vault) -------------------------------------------------------------------
+pivault_postgres_password: "{{ vault_postgres_password }}"
+pivault_jwt_secret: "{{ vault_jwt_secret }}"
+pivault_admin_password: "{{ vault_admin_password }}"
+pivault_tailscale_authkey: "{{ vault_tailscale_authkey | default('') }}"
+pivault_restic_password: "{{ vault_restic_password | default('') }}"
+pivault_b2_account_id: "{{ vault_b2_account_id | default('') }}"
+pivault_b2_account_key: "{{ vault_b2_account_key | default('') }}"
+pivault_grafana_password: "{{ vault_grafana_password | default('') }}"

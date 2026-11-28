@@ -1,0 +1,96 @@
+---
+# Mounts the three SSDs by UUID and pools the data disks with mergerfs.
+# Formatting is deliberately NOT automated: see README.md, "Format the disks (first time only)".
+
+- name: Check that the disk UUIDs were filled in
+  ansible.builtin.assert:
+    that:
+      - item.uuid | length > 0
+      - "'REPLACE' not in item.uuid"
+    fail_msg: >-
+      {{ item.path }} still has the placeholder UUID "{{ item.uuid }}". Run `lsblk -f` on the Pi
+      and put the real filesystem UUIDs in group_vars/all.yml (pivault_data_disks and
+      pivault_parity_disk).
+    quiet: true
+  loop: "{{ pivault_data_disks + [pivault_parity_disk] }}"
+  loop_control:
+    label: "{{ item.path }}"
+
+- name: Look for each disk on the Pi
+  ansible.builtin.stat:
+    path: "/dev/disk/by-uuid/{{ item.uuid }}"
+  loop: "{{ pivault_data_disks + [pivault_parity_disk] }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: disks_by_uuid
+
+- name: Stop if a disk is not attached
+  ansible.builtin.assert:
+    that: item.stat.exists
+    fail_msg: >-
+      No filesystem with UUID {{ item.item.uuid }} (for {{ item.item.path }}) is attached.
+      Check the USB hub and enclosure, that the disk is formatted, and the UUID in
+      group_vars/all.yml against `lsblk -f`.
+    quiet: true
+  loop: "{{ disks_by_uuid.results }}"
+  loop_control:
+    label: "{{ item.item.path }}"
+
+- name: Install mergerfs
+  ansible.builtin.apt:
+    name:
+      - fuse3
+      - mergerfs
+    state: present
+
+- name: Mount the disks by UUID
+  ansible.posix.mount:
+    path: "{{ item.path }}"
+    src: "UUID={{ item.uuid }}"
+    fstype: "{{ pivault_disk_fstype }}"
+    opts: "{{ pivault_disk_mount_opts }}"
+    passno: "2"
+    state: mounted
+  loop: "{{ pivault_data_disks + [pivault_parity_disk] }}"
+  loop_control:
+    label: "{{ item.path }}"
+
+# The pool requires every data disk to be mounted. If one is missing at boot the pool stays
+# down (and Docker with it, see the docker role) instead of quietly writing to the SD card.
+- name: Mount the mergerfs pool
+  ansible.posix.mount:
+    path: "{{ pivault_pool_path }}"
+    src: "{{ pivault_data_disks | map(attribute='path') | join(':') }}"
+    fstype: fuse.mergerfs
+    opts: >-
+      {{ pivault_mergerfs_opts }},nofail,{{ pivault_data_disks | map(attribute='path')
+      | map('regex_replace', '^', 'x-systemd.requires-mounts-for=') | join(',') }}
+    state: mounted
+
+- name: Verify that every mount point is a real mount
+  ansible.builtin.command:
+    argv: [mountpoint, -q, "{{ item }}"]
+  loop: "{{ (pivault_data_disks + [pivault_parity_disk]) | map(attribute='path') | list + [pivault_pool_path] }}"
+  changed_when: false
+  check_mode: false
+
+- name: Create the PiVault data directories on the pool
+  ansible.builtin.file:
+    path: "{{ pivault_pool_path }}/{{ item }}"
+    state: directory
+    owner: "{{ pivault_app_uid }}"
+    group: "{{ pivault_app_gid }}"
+    mode: "0750"
+  loop:
+    - pivault
+    - pivault/originals
+    - pivault/thumbs
+    - pivault/files
+    - pivault/tmp
+    - pivault/db-dumps
+
+# No owner or mode here: the postgres image takes ownership of its data directory on first start.
+- name: Create the Postgres data directory on the first data disk
+  ansible.builtin.file:
+    path: "{{ pivault_postgres_path }}"
+    state: directory

@@ -23,6 +23,13 @@ class Settings(BaseSettings):
     max_upload_bytes: int = 10 * 1024**3  # 10 GB
     # Run thumbnailing inside the API process instead of the worker (handy for dev and tests).
     process_inline: bool = False
+    # Production schema changes go through Alembic (see entrypoint.sh). Tests and the dev
+    # compose set this to true to get tables straight from the models instead.
+    auto_create_tables: bool = False
+    # The web refresh cookie is marked Secure. Turn off only for plain-http dev and tests.
+    cookie_secure: bool = True
+    trash_retention_days: int = 30
+    upload_idle_hours: int = 24
 
 
 @lru_cache

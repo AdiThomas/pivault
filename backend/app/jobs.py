@@ -3,10 +3,16 @@
 import asyncio
 import logging
 import uuid
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import media, storage
+from app.config import get_settings
 from app.db import SessionLocal
-from app.models import Asset, AssetKind, AssetStatus
+from app.models import Asset, AssetKind, AssetStatus, Upload, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -45,8 +51,69 @@ async def process_asset(asset_id: uuid.UUID) -> None:
         await db.commit()
 
 
-async def enqueue_processing(arq_pool, asset_id: uuid.UUID) -> None:
+async def enqueue_processing(arq_pool: Any, asset_id: uuid.UUID) -> None:
     if arq_pool is None:
         await process_asset(asset_id)
     else:
         await arq_pool.enqueue_job("process_asset_job", str(asset_id))
+
+
+# ---------- deletion and housekeeping ----------
+
+
+async def purge_assets(db: AsyncSession, assets: list[Asset]) -> None:
+    """Permanently remove assets: rows first, files second.
+
+    If the process dies in between we leak a file on disk, which is harmless; the other
+    order could leave a row pointing at a file that no longer exists.
+    """
+    if not assets:
+        return
+    targets = [(a.id, a.storage_path) for a in assets]
+    await db.execute(delete(Asset).where(Asset.id.in_([asset_id for asset_id, _ in targets])))
+    await db.commit()
+    for asset_id, storage_path in targets:
+        try:
+            storage.delete_asset_files(asset_id, storage_path)
+        except OSError:
+            log.exception("could not remove files of purged asset %s", asset_id)
+
+
+async def purge_expired_trash(now: datetime | None = None, batch: int = 200) -> int:
+    """Delete for good everything that has sat in the trash past the retention period."""
+    cutoff = (now or utcnow()) - timedelta(days=get_settings().trash_retention_days)
+    purged = 0
+    async with SessionLocal() as db:
+        while True:
+            rows = list(
+                await db.scalars(
+                    select(Asset)
+                    .where(Asset.deleted_at.is_not(None), Asset.deleted_at < cutoff)
+                    .limit(batch)
+                )
+            )
+            if not rows:
+                break
+            await purge_assets(db, rows)
+            purged += len(rows)
+    if purged:
+        log.info("purged %d expired trash items", purged)
+    return purged
+
+
+async def purge_stale_uploads(now: datetime | None = None) -> int:
+    """Drop resumable uploads nobody has touched for a day, rows and partial files."""
+    cutoff = (now or utcnow()) - timedelta(hours=get_settings().upload_idle_hours)
+    async with SessionLocal() as db:
+        ids = list(await db.scalars(select(Upload.id).where(Upload.updated_at < cutoff)))
+        if ids:
+            await db.execute(delete(Upload).where(Upload.id.in_(ids)))
+            await db.commit()
+    for upload_id in ids:
+        try:
+            storage.tus_path(upload_id).unlink(missing_ok=True)
+        except OSError:
+            log.exception("could not remove stale upload %s", upload_id)
+    if ids:
+        log.info("removed %d stale uploads", len(ids))
+    return len(ids)

@@ -66,6 +66,28 @@ def commit_original(tmp_path: Path, asset_id: uuid.UUID, filename: str, when: da
     return rel
 
 
+def tus_path(upload_id: uuid.UUID) -> Path:
+    return root() / "pivault" / "tmp" / "tus" / str(upload_id)
+
+
+def sha256_file(path: Path) -> str:
+    """Blocking: call through asyncio.to_thread for anything large."""
+    digest = hashlib.sha256()
+    with path.open("rb") as src:
+        while chunk := src.read(CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def delete_asset_files(asset_id: uuid.UUID, storage_path: str) -> None:
+    """Remove an original and its thumbnails. Missing files are fine (already gone)."""
+    from app import media  # local import: media pulls in Pillow
+
+    abs_path(storage_path).unlink(missing_ok=True)
+    for size in media.SIZES:
+        abs_path(thumb_rel(asset_id, size)).unlink(missing_ok=True)
+
+
 def disk_usage() -> tuple[int, int]:
     root().mkdir(parents=True, exist_ok=True)
     usage = shutil.disk_usage(root())

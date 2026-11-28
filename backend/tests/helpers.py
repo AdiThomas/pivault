@@ -1,8 +1,12 @@
+import base64
 import io
+import os
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
+from fastapi.testclient import TestClient
 from PIL import Image
 
 
@@ -40,3 +44,39 @@ def mp4_bytes(seconds: int = 3) -> bytes:
             check=True,
         )
         return out.read_bytes()
+
+
+def put_file(
+    client: TestClient,
+    headers: dict[str, str],
+    name: str = "notes.txt",
+    data: bytes | None = None,
+    mime: str = "text/plain",
+    **form: str,
+) -> dict[str, Any]:
+    """Upload through the plain multipart endpoint; random content unless given."""
+    r = client.post(
+        "/api/assets",
+        headers=headers,
+        files={"file": (name, data if data is not None else os.urandom(64), mime)},
+        data=form,
+    )
+    assert r.status_code == 201, r.text
+    return r.json()["asset"]
+
+
+def put_photo(
+    client: TestClient,
+    headers: dict[str, str],
+    name: str = "p.jpg",
+    exif_date: str = "2025:07:14 18:30:00",
+    gps: bool = True,
+    **form: str,
+) -> dict[str, Any]:
+    color = tuple(os.urandom(3))
+    data = jpeg_bytes(color=color, size=(64, 48), exif_date=exif_date, gps=gps)
+    return put_file(client, headers, name, data, "image/jpeg", **form)
+
+
+def tus_meta(**pairs: str) -> str:
+    return ",".join(f"{k} {base64.b64encode(v.encode()).decode()}" for k, v in pairs.items())
