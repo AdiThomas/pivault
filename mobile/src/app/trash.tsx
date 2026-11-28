@@ -1,7 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
-import { Image } from 'expo-image';
 import { router } from 'expo-router';
 import { useMemo, useState } from 'react';
 import { ActivityIndicator, Alert, FlatList, Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native';
@@ -14,6 +13,7 @@ import { api, errorMessage } from '../lib/api';
 import { formatBytes } from '../lib/format';
 import { colors, radius, space } from '../lib/theme';
 import type { AssetWithTrash } from '../lib/types';
+import { AssetImage } from '../components/AssetImage';
 
 const RETENTION_DAYS = 30;
 
@@ -145,7 +145,7 @@ export default function Trash() {
                     color={colors.textDim}
                   />
                   {item.kind !== 'file' && item.status === 'ready' && (
-                    <Image source={api.thumb(item)} style={StyleSheet.absoluteFill} contentFit="cover" cachePolicy="disk" recyclingKey={item.id} />
+                    <AssetImage asset={item} style={StyleSheet.absoluteFill} contentFit="cover" cachePolicy="disk" recyclingKey={item.id} />
                   )}
                 </View>
                 <View style={{ flex: 1 }}>

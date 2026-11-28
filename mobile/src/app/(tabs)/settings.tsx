@@ -11,8 +11,9 @@ import { Skeleton, type IconName } from '../../components/ui';
 import { api, errorMessage, logout as apiLogout } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { formatBytes } from '../../lib/format';
-import { ledger } from '../../lib/ledger';
-import { biometricInfo, faceIdEnabled, forgetStoredPassword, setFaceIdEnabled } from '../../lib/piAuth';
+import { syncBackgroundRegistration } from '../../lib/backup';
+import { getSettings, ledger, setSettings } from '../../lib/ledger';
+import { biometricInfo, faceIdEnabled, forgetStoredPassword, IN_EXPO_GO, setFaceIdEnabled } from '../../lib/piAuth';
 import { colors, radius, space } from '../../lib/theme';
 import { stopTransfers, useTransferSummary } from '../../lib/transfers';
 
@@ -46,6 +47,9 @@ export default function Settings() {
           await apiLogout(); // revokes the refresh token on the server, then clears the Keychain
           await forgetStoredPassword();
           ledger.clear();
+          // The next login has to opt in to automatic backup again from the Backup tab.
+          setSettings({ ...getSettings(), backupEnabled: false });
+          await syncBackgroundRegistration(false).catch(() => {});
           qc.clear();
           router.replace('/login');
         },
@@ -72,6 +76,16 @@ export default function Settings() {
         <View style={styles.track}>
           <View style={[styles.fill, { width: `${Math.max(2, ratio * 100)}%` }]} />
         </View>
+        {s?.low_space && (
+          <View style={styles.warn}>
+            <Ionicons name="warning" size={16} color={colors.warn} />
+            <Text style={styles.warnText}>
+              Your Pi is almost out of space
+              {s.min_free_bytes ? ` (under ${formatBytes(s.min_free_bytes)} free)` : ''}. New uploads and backups are paused
+              until you free some up.
+            </Text>
+          </View>
+        )}
         <View style={styles.statsRow}>
           <Stat n={s?.photos} label="Photos" />
           <Stat n={s?.videos} label="Videos" />
@@ -98,9 +112,11 @@ export default function Settings() {
           <View style={{ flex: 1 }}>
             <Text style={styles.rowLabel}>{bio?.label ?? 'Face ID'} for Pi actions</Text>
             <Text style={styles.hint}>
-              {bio && !bio.available
-                ? `${bio.label} isn’t set up on this iPhone; reboot and shut down will ask for your password.`
-                : 'Unlocks your saved password for reboot and shut down. The password is kept in the iOS Keychain.'}
+              {IN_EXPO_GO
+                ? `${bio?.label ?? 'Face ID'} isn’t available in Expo Go; reboot and shut down ask for your password each time.`
+                : bio && !bio.available
+                  ? `${bio.label} isn’t set up on this iPhone; reboot and shut down will ask for your password.`
+                  : 'Unlocks your saved password for reboot and shut down. It stays in the iOS Keychain and can only be read after Face ID or your passcode.'}
             </Text>
           </View>
           <Switch
@@ -188,6 +204,8 @@ const styles = StyleSheet.create({
   track: { height: 10, borderRadius: 5, backgroundColor: colors.surfaceHigh, overflow: 'hidden' },
   fill: { height: '100%', backgroundColor: colors.accent, borderRadius: 5 },
   statsRow: { flexDirection: 'row', marginTop: space(3) },
+  warn: { flexDirection: 'row', gap: space(2), alignItems: 'flex-start', marginTop: space(2) },
+  warnText: { color: colors.warn, fontSize: 13, flex: 1 },
   statN: { color: colors.text, fontSize: 20, fontWeight: '700' },
   statLabel: { color: colors.textDim, fontSize: 13 },
   groupTitle: {

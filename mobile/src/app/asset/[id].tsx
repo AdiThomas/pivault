@@ -1,7 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
-import { Image } from 'expo-image';
 import * as MediaLibrary from 'expo-media-library/legacy';
 import { router, useLocalSearchParams } from 'expo-router';
 import * as Sharing from 'expo-sharing';
@@ -11,11 +10,13 @@ import { ActivityIndicator, Alert, FlatList, Pressable, ScrollView, StyleSheet, 
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { invalidateAssets, localCopy } from '../../lib/actions';
-import { api, errorMessage } from '../../lib/api';
+import { api, authedSource, ensureFreshToken, errorMessage, originalPath } from '../../lib/api';
+import { useAuth } from '../../lib/auth';
 import { formatBytes } from '../../lib/format';
 import { colors, space } from '../../lib/theme';
 import type { Asset, AssetPage } from '../../lib/types';
 import { useViewerList } from '../../lib/viewer';
+import { AssetImage } from '../../components/AssetImage';
 
 const downloadOriginal = localCopy;
 
@@ -31,9 +32,10 @@ function PhotoPage({ asset, width, height }: { asset: Asset; width: number; heig
       showsHorizontalScrollIndicator={false}
       showsVerticalScrollIndicator={false}
     >
-      <Image
-        source={api.thumb(asset, 'preview')}
-        placeholder={api.thumb(asset, 'thumb')}
+      <AssetImage
+        asset={asset}
+        size="preview"
+        thumbPlaceholder
         style={{ width, height }}
         contentFit="contain"
         cachePolicy="disk"
@@ -44,9 +46,37 @@ function PhotoPage({ asset, width, height }: { asset: Asset; width: number; heig
 }
 
 function VideoPage({ asset, width, height, active }: { asset: Asset; width: number; height: number; active: boolean }) {
-  const player = useVideoPlayer(api.original(asset), (p) => {
+  // AVPlayer bakes the Bearer header into the asset when the source is loaded and reuses it
+  // for every later range request, so a token that expires mid-playback would break
+  // seeking/buffering. The source given to useVideoPlayer is a snapshot (a reactive source
+  // would make the hook restart the video from 0 on every rotation); when the token keeper
+  // rotates the token we swap in a fresh source with replaceAsync and restore the position
+  // and play state. Limit: that swap causes a brief rebuffer, roughly every 14 minutes of
+  // continuous playback.
+  const path = originalPath(asset);
+  const initial = useMemo(() => authedSource(path), [path]);
+  const player = useVideoPlayer(initial, (p) => {
     p.loop = false;
   });
+  const token = useAuth((st) => st.session?.accessToken ?? null);
+  const loadedToken = useRef(initial.headers.Authorization);
+  useEffect(() => {
+    void ensureFreshToken(); // before playback starts; a rotation lands in the effect below
+  }, [path]);
+  useEffect(() => {
+    if (!token || `Bearer ${token}` === loadedToken.current) return;
+    const next = authedSource(path);
+    loadedToken.current = next.headers.Authorization;
+    const at = player.currentTime;
+    const wasPlaying = player.playing;
+    player
+      .replaceAsync(next)
+      .then(() => {
+        player.currentTime = at;
+        if (wasPlaying) player.play();
+      })
+      .catch(() => {});
+  }, [token, player, path]);
   useEffect(() => {
     if (!active) player.pause();
   }, [active, player]);

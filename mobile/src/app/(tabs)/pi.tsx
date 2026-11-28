@@ -10,7 +10,7 @@ import { Card, EmptyState, ProgressBar, SectionTitle, Skeleton, type IconName } 
 import { confirm } from '../../lib/actions';
 import { api, ApiError, errorMessage } from '../../lib/api';
 import { formatBytes, formatUptime, timeAgo } from '../../lib/format';
-import { getConfirmToken } from '../../lib/piAuth';
+import { getConfirmToken, passwordStorageNote } from '../../lib/piAuth';
 import { colors, mono, radius, space } from '../../lib/theme';
 import type { PiAction, PiContainer, PiSmart, PiStatus, RunStatus } from '../../lib/types';
 
@@ -108,11 +108,14 @@ export default function Pi() {
   async function powerAction(action: 'reboot' | 'shutdown') {
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
     const label = action === 'reboot' ? 'Reboot the Pi' : 'Shut down the Pi';
-    const ok = await confirm(
-      `${label}?`,
+    const body =
       action === 'reboot'
         ? 'PiVault goes offline for a minute or two while the Pi restarts. Running uploads pause and resume afterwards.'
-        : 'PiVault stays offline until someone power-cycles the Pi by hand.',
+        : 'PiVault stays offline until someone power-cycles the Pi by hand.';
+    const note = passwordStorageNote('Face ID');
+    const ok = await confirm(
+      `${label}?`,
+      note ? `${body}\n\n${note}` : body,
       action === 'reboot' ? 'Reboot' : 'Shut down',
     );
     if (ok) await run(action, label, undefined, true);

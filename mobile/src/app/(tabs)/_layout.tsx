@@ -7,6 +7,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { TransferPill } from '../../components/TransferPill';
 
+import { startTokenKeeper } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { runBackup, syncBackgroundRegistration } from '../../lib/backup';
 import { getSettings } from '../../lib/ledger';
@@ -21,15 +22,20 @@ const icon =
   );
 
 export default function TabsLayout() {
-  const session = useAuth((s) => s.session);
+  // A boolean, not the session object: token refreshes replace the object and must not
+  // re-run the effect below (which would kick off another backup pass every 15 minutes).
+  const session = useAuth((s) => s.session !== null);
   const insets = useSafeAreaInsets();
 
   useEffect(() => {
     if (!session) return;
+    // Refreshes the access token ~60 s before it expires while the app is in the foreground.
+    const stopKeeper = startTokenKeeper();
     // Resume anything interrupted last time (uploads continue from the server's tus offset).
     startTransfers();
     syncBackgroundRegistration(getSettings().background).catch(() => {});
-    // Opening the app is the most reliable backup trigger on iOS.
+    // Opening the app is the most reliable backup trigger on iOS. runBackup is a no-op until
+    // the user has tapped "Start backup" on the Backup tab once.
     runBackup().catch(() => {});
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
@@ -37,7 +43,10 @@ export default function TabsLayout() {
         runBackup().catch(() => {});
       }
     });
-    return () => sub.remove();
+    return () => {
+      sub.remove();
+      stopKeeper();
+    };
   }, [session]);
 
   if (!session) return <Redirect href="/login" />;

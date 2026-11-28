@@ -38,16 +38,33 @@ export const ledger = {
 };
 
 export interface BackupSettings {
+  /**
+   * Automatic backup (on app open, on return to the foreground, in the background) runs only
+   * once the user has seen the Backup tab and tapped "Start backup". Reset on logout.
+   */
+  backupEnabled: boolean;
   wifiOnly: boolean;
+  /** Off by default: videos are large and the Pi starts out on an SD card. */
   includeVideos: boolean;
   background: boolean;
 }
 
-const DEFAULTS: BackupSettings = { wifiOnly: true, includeVideos: true, background: true };
+export const DEFAULT_BACKUP_SETTINGS: BackupSettings = {
+  backupEnabled: false,
+  wifiOnly: true,
+  includeVideos: false,
+  background: true,
+};
+const DEFAULTS = DEFAULT_BACKUP_SETTINGS;
 
 export function getSettings(): BackupSettings {
   const row = db.getFirstSync<{ value: string }>("SELECT value FROM kv WHERE key = 'backup'");
-  return row ? { ...DEFAULTS, ...JSON.parse(row.value) } : DEFAULTS;
+  if (!row) return DEFAULTS;
+  try {
+    return { ...DEFAULTS, ...(JSON.parse(row.value) as Partial<BackupSettings>) };
+  } catch {
+    return DEFAULTS;
+  }
 }
 
 export function setSettings(s: BackupSettings) {

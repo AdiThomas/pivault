@@ -1,7 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
-import { Image } from 'expo-image';
 import { router, useFocusEffect } from 'expo-router';
 import { useCallback, useMemo, useState } from 'react';
 import {
@@ -38,6 +37,7 @@ import { colors, radius, space } from '../../lib/theme';
 import { enqueueDownload, useTransfers } from '../../lib/transfers';
 import type { Asset, Folder } from '../../lib/types';
 import { setViewerList } from '../../lib/viewer';
+import { AssetImage } from '../../components/AssetImage';
 
 type Crumb = { id: string | null; name: string };
 type Item = { type: 'folder'; key: string; folder: Folder } | { type: 'file'; key: string; asset: Asset };
@@ -538,7 +538,7 @@ function Row(props: {
           <Ionicons name="folder" size={26} color={colors.accent} />
         </View>
       ) : item.asset.kind !== 'file' && item.asset.status === 'ready' ? (
-        <Image source={api.thumb(item.asset)} style={styles.thumb} contentFit="cover" cachePolicy="disk" recyclingKey={item.asset.id} />
+        <AssetImage asset={item.asset} style={styles.thumb} contentFit="cover" cachePolicy="disk" recyclingKey={item.asset.id} />
       ) : (
         <View style={styles.iconBox}>
           <Ionicons name={iconFor(item.asset)} size={24} color={colors.textDim} />

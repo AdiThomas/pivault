@@ -6,6 +6,7 @@ import { useMemo } from 'react';
 import { ActionSheetIOS, Alert, Platform, Pressable, SectionList, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { SpaceBanner } from '../components/SpaceBanner';
 import { EmptyState, IconButton, ProgressBar } from '../components/ui';
 import { errorMessage } from '../lib/api';
 import { formatBytes } from '../lib/format';
@@ -107,6 +108,8 @@ export default function Transfers() {
           />
         </View>
       </View>
+
+      <SpaceBanner style={{ marginHorizontal: space(4), marginTop: space(3) }} />
 
       {summary.active > 0 && (
         <View style={styles.overall}>

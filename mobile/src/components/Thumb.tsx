@@ -1,12 +1,11 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { Image } from 'expo-image';
 import { memo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { api } from '../lib/api';
 import { formatDuration } from '../lib/format';
 import { colors } from '../lib/theme';
 import type { Asset } from '../lib/types';
+import { AssetImage } from './AssetImage';
 
 interface Props {
   asset: Asset;
@@ -33,8 +32,8 @@ function ThumbInner({ asset, size, onPress, onLongPress, selecting, selected }: 
         {ready && !isFile ? (
           <>
           <Ionicons name={asset.kind === 'video' ? 'film-outline' : 'image-outline'} size={20} color={colors.border} />
-          <Image
-            source={api.thumb(asset)}
+          <AssetImage
+            asset={asset}
             style={StyleSheet.absoluteFill}
             contentFit="cover"
             cachePolicy="disk"

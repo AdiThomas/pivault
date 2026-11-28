@@ -6,8 +6,10 @@ import { useCallback, useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { runBackup, syncBackgroundRegistration, useBackup } from '../../lib/backup';
+import { SpaceBanner } from '../../components/SpaceBanner';
+import { runBackup, startBackup, syncBackgroundRegistration, useBackup } from '../../lib/backup';
 import { type BackupSettings, getSettings, ledger, setSettings } from '../../lib/ledger';
+import { clearOutOfSpace } from '../../lib/space';
 import { colors, radius, space } from '../../lib/theme';
 import { useTransferSummary } from '../../lib/transfers';
 
@@ -49,7 +51,13 @@ export default function Backup() {
     setLocal(next);
     setSettings(next);
     Haptics.selectionAsync();
-    if ('background' in patch) syncBackgroundRegistration(next.background).catch(() => {});
+    if ('background' in patch || 'backupEnabled' in patch) syncBackgroundRegistration(next.background).catch(() => {});
+  }
+
+  function start() {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    setLocal({ ...settings, backupEnabled: true });
+    void startBackup();
   }
 
   const ratio = total ? Math.min(1, done / total) : 0;
@@ -58,13 +66,15 @@ export default function Backup() {
       ? 'Looking for new photos…'
       : progress.phase === 'uploading'
         ? `Uploading ${progress.uploaded} of ${progress.queued}`
-        : progress.phase === 'error'
+        : progress.phase === 'error' || progress.phase === 'no-space'
           ? (progress.message ?? 'Something went wrong')
           : progress.message ?? (total !== null && done >= total ? 'Everything is backed up' : 'Ready');
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={{ paddingTop: insets.top + space(2), paddingBottom: 120 }}>
       <Text style={styles.title}>Backup</Text>
+
+      <SpaceBanner style={{ marginHorizontal: space(4), marginBottom: space(4) }} />
 
       {!permission?.granted ? (
         <View style={styles.card}>
@@ -74,6 +84,29 @@ export default function Backup() {
           <Pressable style={styles.primary} onPress={requestPermission}>
             <Text style={styles.primaryText}>Allow access</Text>
           </Pressable>
+        </View>
+      ) : !settings.backupEnabled ? (
+        <View style={styles.card}>
+          <Ionicons name="cloud-upload-outline" size={32} color={colors.accent} />
+          <Text style={styles.cardTitle}>Back up this iPhone to your Pi</Text>
+          <Text style={styles.cardText}>
+            {settings.includeVideos ? 'Photos and videos' : 'Photos (not videos)'} from this iPhone’s library are
+            uploaded to your Pi, newest first
+            {total !== null ? ` — about ${total.toLocaleString()} item${total === 1 ? '' : 's'}` : ''}. Items your Pi already
+            has are skipped. {settings.wifiOnly ? 'Only on Wi-Fi. ' : 'Also over mobile data. '}
+            Nothing is deleted from your iPhone. Change these options below before you start.
+          </Text>
+          <View style={styles.note}>
+            <Ionicons name="warning-outline" size={16} color={colors.warn} />
+            <Text style={styles.noteText}>
+              Your Pi currently stores everything on its SD card. SD cards are small and can fail, so keep your iPhone
+              copies (or iCloud) until a proper drive is set up.
+            </Text>
+          </View>
+          <Pressable style={({ pressed }) => [styles.primary, pressed && { opacity: 0.8 }]} onPress={start}>
+            <Text style={styles.primaryText}>Start backup</Text>
+          </Pressable>
+          <Text style={styles.settingHint}>After this, backup also runs when you open the app and in the background.</Text>
         </View>
       ) : (
         <View style={styles.card}>
@@ -85,9 +118,15 @@ export default function Backup() {
           <ProgressBar value={ratio} />
           <View style={styles.statusRow}>
             <Ionicons
-              name={progress.phase === 'error' ? 'alert-circle' : progress.running ? 'sync' : 'checkmark-circle'}
+              name={progress.phase === 'error' || progress.phase === 'no-space' ? 'alert-circle' : progress.running ? 'sync' : 'checkmark-circle'}
               size={16}
-              color={progress.phase === 'error' ? colors.danger : progress.running ? colors.accent : colors.good}
+              color={
+                progress.phase === 'error' || progress.phase === 'no-space'
+                  ? colors.danger
+                  : progress.running
+                    ? colors.accent
+                    : colors.good
+              }
             />
             <Text style={styles.status}>{statusText}</Text>
           </View>
@@ -96,6 +135,7 @@ export default function Backup() {
             disabled={progress.running}
             onPress={() => {
               Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              clearOutOfSpace(); // a manual run is the user's "try again"
               void runBackup();
             }}
           >
@@ -124,8 +164,21 @@ export default function Backup() {
       </Pressable>
 
       <View style={styles.group}>
+        {settings.backupEnabled && (
+          <SettingRow
+            label="Automatic backup"
+            hint="Back up when you open the app and in the background."
+            value={settings.backupEnabled}
+            onChange={(v) => update({ backupEnabled: v })}
+          />
+        )}
         <SettingRow label="Wi-Fi only" value={settings.wifiOnly} onChange={(v) => update({ wifiOnly: v })} />
-        <SettingRow label="Include videos" value={settings.includeVideos} onChange={(v) => update({ includeVideos: v })} />
+        <SettingRow
+          label="Include videos"
+          hint="Videos are large; your Pi's SD card fills up quickly."
+          value={settings.includeVideos}
+          onChange={(v) => update({ includeVideos: v })}
+        />
         <SettingRow
           label="Background backup"
           hint="iOS decides when this runs, often overnight while charging."
@@ -196,4 +249,14 @@ const styles = StyleSheet.create({
   transfersRow: { flexDirection: 'row', alignItems: 'center', gap: space(3), padding: space(4) },
   dot: { width: 8, height: 8, borderRadius: 4, backgroundColor: colors.danger },
   settingHint: { color: colors.textDim, fontSize: 12, marginTop: 2 },
+  note: {
+    flexDirection: 'row',
+    gap: space(2),
+    alignItems: 'flex-start',
+    backgroundColor: 'rgba(255, 181, 71, 0.10)',
+    borderRadius: radius.md,
+    padding: space(3),
+    marginTop: space(1),
+  },
+  noteText: { color: colors.warn, fontSize: 13, flex: 1 },
 });

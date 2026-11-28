@@ -1,6 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
-import { Image } from 'expo-image';
 import { router, useFocusEffect } from 'expo-router';
 import { useCallback, useMemo, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
@@ -18,6 +17,7 @@ import { useTimeline } from '../../lib/queries';
 import { colors, radius, space, TAB_BAR_HEIGHT } from '../../lib/theme';
 import type { Asset, YearGroup } from '../../lib/types';
 import { setViewerList } from '../../lib/viewer';
+import { AssetImage } from '../../components/AssetImage';
 
 export default function Photos() {
   const insets = useSafeAreaInsets();
@@ -136,7 +136,7 @@ export default function Photos() {
             const yearsAgo = new Date().getFullYear() - g.year;
             return (
               <Pressable key={g.year} onPress={() => openYear(g)} style={({ pressed }) => [styles.otdCard, pressed && { opacity: 0.85 }]}>
-                <Image source={api.thumb(cover, 'preview')} style={StyleSheet.absoluteFill} contentFit="cover" cachePolicy="disk" />
+                <AssetImage asset={cover} size="preview" style={StyleSheet.absoluteFill} contentFit="cover" cachePolicy="disk" />
                 <View style={styles.otdShade} />
                 <View style={styles.otdText}>
                   <Text style={styles.otdYears}>{yearsAgo === 1 ? '1 year ago' : `${yearsAgo} years ago`}</Text>

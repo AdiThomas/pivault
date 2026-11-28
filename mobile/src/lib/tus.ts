@@ -8,8 +8,8 @@
 import { File, FileMode } from 'expo-file-system';
 import * as FS from 'expo-file-system/legacy';
 
-import { refreshTokens } from './api';
-import { getSession } from './auth';
+import { freshSession, OutOfSpaceError, refreshTokens } from './api';
+import type { TusHeadResult } from './tusResume';
 
 export const TUS_THRESHOLD = 50 * 1024 * 1024;
 export const CHUNK_SIZE = 8 * 1024 * 1024;
@@ -75,7 +75,7 @@ function header(headers: Record<string, string> | undefined, name: string): stri
 }
 
 async function authed(): Promise<{ base: string; auth: Record<string, string> }> {
-  const s = await getSession();
+  const s = await freshSession();
   if (!s) throw new Error('Not logged in');
   return { base: s.serverUrl, auth: { Authorization: `Bearer ${s.accessToken}` } };
 }
@@ -88,22 +88,74 @@ export async function tusCreate(size: number, meta: TusMeta, retry = true): Prom
     headers: { ...TUS, ...auth, 'Upload-Length': String(size), 'Upload-Metadata': encodeMetadata(meta) },
   });
   if (res.status === 401 && retry && (await refreshTokens())) return tusCreate(size, meta, false);
+  if (res.status === 507) throw new OutOfSpaceError();
   if (res.status !== 201) throw new Error(`Could not start upload (${res.status})`);
   const loc = res.headers.get('Location');
   if (!loc) throw new Error('Server did not return an upload location');
   return /^https?:\/\//.test(loc) ? loc : `${base}${loc.startsWith('/') ? '' : '/'}${loc}`;
 }
 
-/** HEAD → server's current offset, or throws TusGoneError if the upload no longer exists. */
-export async function tusOffset(url: string, retry = true): Promise<number> {
+/**
+ * HEAD → the server's view of the upload. A finished upload reports Upload-Offset ==
+ * Upload-Length and, once ingested, its Upload-Asset-Id. 404/410 → { kind: 'gone' }.
+ */
+export async function tusHead(url: string, retry = true): Promise<TusHeadResult> {
   const { auth } = await authed();
   const res = await fetch(url, { method: 'HEAD', headers: { ...TUS, ...auth, 'Cache-Control': 'no-store' } });
-  if (res.status === 401 && retry && (await refreshTokens())) return tusOffset(url, false);
-  if (res.status === 404 || res.status === 410) throw new TusGoneError('Upload expired on the server');
+  if (res.status === 401 && retry && (await refreshTokens())) return tusHead(url, false);
+  if (res.status === 404 || res.status === 410) return { kind: 'gone' };
   if (!res.ok) throw new Error(`Upload status check failed (${res.status})`);
   const off = Number(res.headers.get('Upload-Offset'));
   if (!Number.isFinite(off)) throw new Error('Server sent no Upload-Offset');
-  return off;
+  const lenRaw = res.headers.get('Upload-Length');
+  const len = lenRaw === null ? NaN : Number(lenRaw);
+  return {
+    kind: 'status',
+    offset: off,
+    length: Number.isFinite(len) ? len : null,
+    assetId: res.headers.get('Upload-Asset-Id') || null,
+  };
+}
+
+/** HEAD → server's current offset, or throws TusGoneError if the upload no longer exists. */
+export async function tusOffset(url: string): Promise<number> {
+  const head = await tusHead(url);
+  if (head.kind === 'gone') throw new TusGoneError('Upload expired on the server');
+  return head.offset;
+}
+
+/**
+ * Zero-length PATCH at offset == length: asks the server to (re)run the ingest step for an
+ * upload whose bytes are all there but whose finalize failed or timed out.
+ */
+export async function tusFinalize(url: string, offset: number, retry = true): Promise<ChunkResult> {
+  const { auth } = await authed();
+  const res = await fetch(url, {
+    method: 'PATCH',
+    headers: {
+      ...TUS,
+      ...auth,
+      'Content-Type': 'application/offset+octet-stream',
+      'Upload-Offset': String(offset),
+      'Content-Length': '0',
+    },
+    body: '',
+  });
+  if (res.status === 401 && retry && (await refreshTokens())) return tusFinalize(url, offset, false);
+  return chunkResult(res.status, offset, (name) => res.headers.get(name) ?? undefined);
+}
+
+function chunkResult(status: number, offset: number, get: (name: string) => string | undefined): ChunkResult {
+  if (status === 409 || status === 423) return { offset, conflict: true };
+  if (status === 404 || status === 410) throw new TusGoneError('Upload expired on the server');
+  if (status === 507) throw new OutOfSpaceError();
+  if (status !== 204 && status !== 200) throw new Error(`Chunk upload failed (${status})`);
+  const next = Number(get('Upload-Offset'));
+  return {
+    offset: Number.isFinite(next) ? next : offset,
+    assetId: get('Upload-Asset-Id') || undefined,
+    duplicate: get('Upload-Duplicate') === 'true',
+  };
 }
 
 export async function tusTerminate(url: string): Promise<void> {
@@ -186,13 +238,5 @@ export async function tusPatch(
   if (res.status === 401 && retry && (await refreshTokens())) {
     return tusPatch(url, chunkUri, offset, onProgress, ctl, false);
   }
-  if (res.status === 409 || res.status === 423) return { offset, conflict: true };
-  if (res.status === 404 || res.status === 410) throw new TusGoneError('Upload expired on the server');
-  if (res.status !== 204 && res.status !== 200) throw new Error(`Chunk upload failed (${res.status})`);
-  const next = Number(header(res.headers, 'Upload-Offset'));
-  return {
-    offset: Number.isFinite(next) ? next : offset,
-    assetId: header(res.headers, 'Upload-Asset-Id'),
-    duplicate: header(res.headers, 'Upload-Duplicate') === 'true',
-  };
+  return chunkResult(res.status, offset, (name) => header(res.headers, name));
 }

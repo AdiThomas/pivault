@@ -34,7 +34,12 @@
       "expo-video",
       "expo-background-task",
       "expo-sharing",
-      "expo-secure-store",
+      [
+        "expo-secure-store",
+        {
+          "faceIDPermission": "PiVault uses Face ID to unlock your saved password for rebooting or shutting down your Pi."
+        }
+      ],
       "expo-sqlite",
       [
         "expo-media-library",

@@ -45,6 +45,9 @@ export interface Stats {
   bytes_used: number;
   disk_total_bytes: number;
   disk_free_bytes: number;
+  /** True when free space is under min_free_bytes; uploads are refused with 507. */
+  low_space?: boolean;
+  min_free_bytes?: number;
 }
 
 export interface AssetWithTrash extends Asset {

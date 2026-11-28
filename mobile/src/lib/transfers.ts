@@ -9,22 +9,26 @@ import * as FS from 'expo-file-system/legacy';
 import * as MediaLibrary from 'expo-media-library/legacy';
 import { create } from 'zustand';
 
-import { authedSource, refreshTokens } from './api';
+import { authedSource, ensureFreshToken, freshSession, OutOfSpaceError, refreshTokens } from './api';
 import { getSession } from './auth';
 import { mimeFromName } from './format';
 import { db, ledger } from './ledger';
+import { clearOutOfSpace, markOutOfSpace, OUT_OF_SPACE_MESSAGE } from './space';
 import {
   AbortedError,
   type Cancellable,
+  type ChunkResult,
   CHUNK_SIZE,
   TusGoneError,
   TUS_THRESHOLD,
   tusCreate,
-  tusOffset,
+  tusFinalize,
+  tusHead,
   tusPatch,
   tusTerminate,
   writeChunk,
 } from './tus';
+import { decideTusResume } from './tusResume';
 import type { Asset } from './types';
 
 export type TransferKind = 'upload' | 'download';
@@ -49,6 +53,7 @@ export interface Transfer {
   device_asset_id: string | null;
   taken_at: string | null;
   tus_url: string | null;
+  tus_restarts: number; // automatic restarts from zero after the server lost the upload
   resume_data: string | null;
   error: string | null;
   created: number;
@@ -81,6 +86,12 @@ db.execSync(`
   );
   CREATE INDEX IF NOT EXISTS transfers_status ON transfers (status, created);
 `);
+// Added after the first release: older databases get the column here.
+try {
+  db.execSync('ALTER TABLE transfers ADD COLUMN tus_restarts INTEGER NOT NULL DEFAULT 0');
+} catch {
+  // already there
+}
 
 const MAX_PARALLEL = 2;
 const ROOT = `${FS.documentDirectory ?? ''}transfers/`;
@@ -330,12 +341,16 @@ export function stopTransfers() {
 export function retry(id: string) {
   const t = get(id);
   if (!t || t.status === 'running' || t.status === 'done') return;
-  patch(id, { status: 'queued', error: null });
+  patch(id, { status: 'queued', error: null, tus_restarts: 0 });
+  clearOutOfSpace();
   pump();
 }
 
 export function retryAllFailed() {
-  db.runSync("UPDATE transfers SET status = 'queued', error = NULL WHERE status IN ('failed','paused')");
+  clearOutOfSpace();
+  db.runSync(
+    "UPDATE transfers SET status = 'queued', error = NULL, tus_restarts = 0 WHERE status IN ('failed','paused')",
+  );
   reload();
   pump();
 }
@@ -440,6 +455,12 @@ async function run(t: Transfer) {
     } else if (ctl.mode === 'pause') {
       patch(t.id, { status: 'paused' });
       settle(t.id, null, new Error('Paused'));
+    } else if (e instanceof OutOfSpaceError) {
+      // The Pi is full: don't let every other queued upload hit the same wall.
+      markOutOfSpace();
+      patch(t.id, { status: 'failed', error: OUT_OF_SPACE_MESSAGE });
+      settle(t.id, null, new Error(OUT_OF_SPACE_MESSAGE));
+      failQueuedUploads(OUT_OF_SPACE_MESSAGE);
     } else {
       const msg = e instanceof Error ? e.message : String(e);
       patch(t.id, { status: 'failed', error: msg });
@@ -449,6 +470,17 @@ async function run(t: Transfer) {
     running.delete(t.id);
     pump();
   }
+}
+
+function failQueuedUploads(reason: string) {
+  const queued = db.getAllSync<{ id: string }>("SELECT id FROM transfers WHERE kind = 'upload' AND status = 'queued'");
+  if (!queued.length) return;
+  db.runSync("UPDATE transfers SET status = 'failed', error = ?, updated = ? WHERE kind = 'upload' AND status = 'queued'", [
+    reason,
+    Date.now(),
+  ]);
+  for (const q of queued) settle(q.id, null, new Error(reason));
+  reload();
 }
 
 /** Find the upload source; library assets are re-resolved if the old URI is gone. */
@@ -477,12 +509,10 @@ async function runUpload(t: Transfer, ctl: Control) {
   if (src.size !== t.size) patch(t.id, { size: src.size });
   const deviceId = t.origin === 'backup' ? session.deviceId : null;
 
-  let assetId: string | null = null;
-  if (src.size > TUS_THRESHOLD) {
-    assetId = await uploadTus(t, src, deviceId, ctl);
-  } else {
-    assetId = await uploadMultipart(t, src, deviceId, ctl);
-  }
+  // Both paths return the server's asset id or throw: a transfer is never done without one.
+  const assetId =
+    src.size > TUS_THRESHOLD ? await uploadTus(t, src, deviceId, ctl) : await uploadMultipart(t, src, deviceId, ctl);
+  clearOutOfSpace();
 
   if (t.device_asset_id && t.origin === 'backup') ledger.add(t.device_asset_id, assetId);
   if (t.owns_source && t.source_uri) await removeQuietly(dirOf(t.source_uri));
@@ -495,8 +525,8 @@ async function uploadMultipart(
   deviceId: string | null,
   ctl: Control,
   retryAuth = true,
-): Promise<string | null> {
-  const s = await getSession();
+): Promise<string> {
+  const s = await freshSession();
   if (!s) throw new Error('Not logged in');
   const parameters: Record<string, string> = {};
   if (t.folder_id) parameters.folder_id = t.folder_id;
@@ -526,12 +556,34 @@ async function uploadMultipart(
   if (res.status === 401 && retryAuth && (await refreshTokens())) {
     return uploadMultipart(t, src, deviceId, ctl, false);
   }
+  if (res.status === 507) throw new OutOfSpaceError();
   if (res.status !== 201) throw new Error(`Upload failed (${res.status})`);
+  let id: string | undefined;
   try {
-    return (JSON.parse(res.body) as { asset: { id: string } }).asset.id;
+    id = (JSON.parse(res.body) as { asset?: { id?: string } }).asset?.id;
   } catch {
-    return null;
+    id = undefined;
   }
+  if (!id) throw new Error('Your Pi accepted the upload but sent no asset id');
+  return id;
+}
+
+// After a finalize that timed out or failed, poll this long for the Pi to finish ingesting
+// (hashing a multi-GB video on an SD card can take minutes).
+const FINALIZE_WAITS_MS = [2_000, 5_000, 10_000, 15_000, 20_000, 30_000, 30_000, 30_000, 30_000];
+const MAX_CHUNK_RECOVERIES = 3;
+const MAX_CONFLICTS = 5;
+
+function sleep(ms: number, ctl: Control): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const tick = () => {
+      if (ctl.aborted) reject(new AbortedError());
+      else if (Date.now() - started >= ms) resolve();
+      else setTimeout(tick, Math.min(250, ms));
+    };
+    tick();
+  });
 }
 
 async function uploadTus(
@@ -539,19 +591,14 @@ async function uploadTus(
   src: { uri: string; size: number },
   deviceId: string | null,
   ctl: Control,
-): Promise<string | null> {
-  let url = get(t.id)?.tus_url ?? null;
+): Promise<string> {
+  const row = get(t.id);
+  let url: string | null = row?.tus_url ?? null;
+  let restarts = row?.tus_restarts ?? 0;
   let offset = 0;
-  if (url) {
-    try {
-      offset = await tusOffset(url);
-    } catch (e) {
-      if (!(e instanceof TusGoneError)) throw e;
-      url = null;
-    }
-  }
-  if (!url) {
-    url = await tusCreate(src.size, {
+
+  const create = async (): Promise<string> => {
+    const created = await tusCreate(src.size, {
       filename: t.name,
       filetype: t.mime,
       device_id: deviceId,
@@ -559,37 +606,108 @@ async function uploadTus(
       created_at: t.taken_at,
       folder_id: t.folder_id,
     });
+    url = created;
     offset = 0;
-    patch(t.id, { tus_url: url, bytes_done: 0 });
+    patch(t.id, { tus_url: created, bytes_done: 0 });
+    return created;
+  };
+
+  /**
+   * Ask the server where this upload stands (HEAD) and act on decideTusResume.
+   * Returns the asset id when the upload is finished, null to keep sending from `offset`.
+   */
+  const resync = async (current: string): Promise<string | null> => {
+    for (let attempt = 0; ; attempt++) {
+      if (ctl.aborted) throw new AbortedError();
+      const decision = decideTusResume(await tusHead(current), src.size, restarts);
+      switch (decision.action) {
+        case 'done':
+          return decision.assetId;
+        case 'fail':
+          throw new Error(decision.reason);
+        case 'continue':
+          offset = decision.offset;
+          patch(t.id, { bytes_done: offset });
+          return null;
+        case 'restart':
+          restarts++;
+          patch(t.id, { tus_url: null, bytes_done: 0, tus_restarts: restarts });
+          await create();
+          return null;
+        case 'finalize': {
+          offset = src.size;
+          let r: ChunkResult | null = null;
+          try {
+            r = await tusFinalize(current, src.size);
+          } catch (e) {
+            if (e instanceof OutOfSpaceError) throw e;
+            if (e instanceof TusGoneError) continue; // HEAD again: decides restart or fail
+            r = null; // timeout / network / 5xx: give the Pi a moment, then HEAD again
+          }
+          if (r && !r.conflict && r.assetId) return r.assetId;
+          // 423/409: another request (our timed-out PATCH) is still ingesting. Wait and look again.
+          const wait = FINALIZE_WAITS_MS[attempt];
+          if (wait === undefined) throw new Error('Your Pi is still processing this upload. Tap Retry in a few minutes.');
+          await sleep(wait, ctl);
+          break;
+        }
+      }
+    }
+  };
+
+  if (url) {
+    const done = await resync(url);
+    if (done) return done;
+  } else {
+    await create();
   }
 
   const chunkDir = `${FS.cacheDirectory ?? ''}tus/`;
   await ensureDir(chunkDir);
   const chunkUri = `${chunkDir}${t.id}.part`;
   let conflicts = 0;
+  let recoveries = 0;
   try {
-    while (offset < src.size) {
+    for (;;) {
       if (ctl.aborted) throw new AbortedError();
+      const current = url as string | null;
+      if (!current) throw new Error('Upload has no server location');
+      if (offset >= src.size) {
+        // Every byte is on the Pi but we have no asset id yet.
+        const done = await resync(current);
+        if (done) return done;
+        continue;
+      }
       const length = Math.min(CHUNK_SIZE, src.size - offset);
       await writeChunk(src.uri, offset, length, chunkUri);
       if (ctl.aborted) throw new AbortedError();
       const base = offset;
-      const r = await tusPatch(url, chunkUri, offset, (sent) => progress(t.id, base + Math.min(sent, length)), ctl);
+      let r: ChunkResult;
+      try {
+        r = await tusPatch(current, chunkUri, offset, (sent) => progress(t.id, base + Math.min(sent, length)), ctl);
+      } catch (e) {
+        if (ctl.aborted || e instanceof AbortedError || e instanceof OutOfSpaceError) throw e;
+        // Gone → restart once or fail. Network error or the 60 s request timeout (typical for
+        // the final PATCH while the Pi hashes and ingests a big file) → ask the server where
+        // we are instead of re-uploading.
+        if (!(e instanceof TusGoneError) && ++recoveries > MAX_CHUNK_RECOVERIES) throw e;
+        const done = await resync(current);
+        if (done) return done;
+        continue;
+      }
       if (r.conflict) {
         // Our offset and the server's disagree (e.g. a PATCH landed but its reply was lost).
-        if (++conflicts > 5) throw new Error('Upload offset keeps changing; try again later');
-        offset = await tusOffset(url);
+        if (++conflicts > MAX_CONFLICTS) throw new Error('Upload offset keeps changing; try again later');
+        const done = await resync(current);
+        if (done) return done;
         continue;
       }
       conflicts = 0;
+      recoveries = 0;
       offset = r.offset;
       patch(t.id, { bytes_done: offset });
-      if (offset >= src.size) return r.assetId ?? null;
+      if (offset >= src.size && r.assetId) return r.assetId;
     }
-    return null;
-  } catch (e) {
-    if (e instanceof TusGoneError) patch(t.id, { tus_url: null, bytes_done: 0 });
-    throw e;
   } finally {
     await removeQuietly(chunkUri);
   }
@@ -598,6 +716,7 @@ async function uploadTus(
 async function runDownload(t: Transfer, ctl: Control, retryAuth = true): Promise<void> {
   if (!t.asset_id || !t.dest_uri) throw new Error('Broken download entry');
   await ensureDir(dirOf(t.dest_uri));
+  await ensureFreshToken();
   const src = authedSource(`/api/assets/${t.asset_id}/original`);
   const fresh = get(t.id);
   const task = FS.createDownloadResumable(
