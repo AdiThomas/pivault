@@ -1,0 +1,162 @@
+---
+# The application: checkout, data directories, deploy/.env, backup timer, `docker compose up`.
+# Works in both storage modes; the paths come from group_vars/all.yml (pivault_storage_path,
+# pivault_postgres_path).
+
+# ---- checkout ----------------------------------------------------------------------------------
+- name: Create the application directory
+  ansible.builtin.file:
+    path: "{{ pivault_dir }}"
+    state: directory
+    owner: "{{ pivault_user }}"
+    group: "{{ pivault_user }}"
+    mode: "0755"
+
+- name: Look for an existing checkout
+  ansible.builtin.stat:
+    path: "{{ pivault_dir }}/.git"
+  register: pivault_checkout
+
+# First run: clone `main` (or pivault_version). Later runs leave the checkout alone unless a
+# version is pinned, because the release deploy job moves it to the deployed tag.
+- name: Check out the repository
+  ansible.builtin.git:
+    repo: "{{ pivault_repo_url }}"
+    dest: "{{ pivault_dir }}"
+    version: "{{ pivault_version if pivault_version | length > 0 else 'main' }}"
+    update: "{{ pivault_version | length > 0 or not pivault_checkout.stat.exists }}"
+  become: true
+  become_user: "{{ pivault_user }}"
+
+# ---- data directories --------------------------------------------------------------------------
+- name: Check that the pool is mounted (pool mode)
+  ansible.builtin.command:
+    argv: [mountpoint, -q, "{{ pivault_pool_path }}"]
+  changed_when: false
+  check_mode: false
+  when: pivault_storage_mode == 'pool'
+
+- name: Create the storage directories
+  ansible.builtin.file:
+    path: "{{ pivault_storage_path }}/{{ item }}"
+    state: directory
+    owner: "{{ pivault_app_uid }}"
+    group: "{{ pivault_app_gid }}"
+    mode: "0750"
+  loop:
+    - pivault
+    - pivault/originals
+    - pivault/thumbs
+    - pivault/files
+    - pivault/tmp
+    - pivault/db-dumps
+
+# No owner: the postgres image chowns its data directory on first start (and sets 0700 itself).
+- name: Create the Postgres data directory
+  ansible.builtin.file:
+    path: "{{ pivault_postgres_path }}"
+    state: directory
+    mode: "0700"
+
+- name: Create the state and config directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /var/lib/pivault, mode: "0755" }
+    - { path: /etc/pivault, mode: "0750" }
+  loop_control:
+    label: "{{ item.path }}"
+
+# ---- deploy/.env -------------------------------------------------------------------------------
+- name: Ask tailscaled for this machine's MagicDNS name
+  ansible.builtin.command:
+    argv: [tailscale, status, --json]
+  register: pivault_ts_status
+  changed_when: false
+  check_mode: false
+  when: pivault_host | length == 0
+
+- name: Work out the host name Caddy serves
+  ansible.builtin.set_fact:
+    pivault_effective_host: >-
+      {{ pivault_host if pivault_host | length > 0
+         else ((pivault_ts_status.stdout | from_json).Self.DNSName | regex_replace('\.$', '')) }}
+
+- name: Stop when there is no host name
+  ansible.builtin.assert:
+    that: pivault_effective_host | length > 0
+    fail_msg: >-
+      Could not find the Tailscale name of this machine. Enable MagicDNS in the Tailscale admin
+      console or set pivault_host in group_vars/all.yml.
+    quiet: true
+
+- name: Read the current deploy/.env
+  ansible.builtin.slurp:
+    src: "{{ pivault_dir }}/deploy/.env"
+  register: pivault_env_current
+  failed_when: false
+
+# Keep the image the release deploy job wrote unless pivault_image overrides it.
+- name: Work out the api/worker image
+  ansible.builtin.set_fact:
+    pivault_effective_image: >-
+      {{ pivault_image if pivault_image | length > 0
+         else ((pivault_env_current.content | default('') | b64decode)
+               | regex_search('(?m)^PIVAULT_IMAGE=(\S+)$', '\1') | default([''], true) | first) }}
+
+- name: Render deploy/.env
+  ansible.builtin.template:
+    src: env.j2
+    dest: "{{ pivault_dir }}/deploy/.env"
+    owner: "{{ pivault_user }}"
+    group: "{{ pivault_user }}"
+    mode: "0600"
+  no_log: true
+  register: pivault_env_file
+
+# ---- backups -----------------------------------------------------------------------------------
+- name: Render /etc/pivault/backup.env
+  ansible.builtin.template:
+    src: backup.env.j2
+    dest: /etc/pivault/backup.env
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Install the nightly backup service and timer
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - pivault-backup.service
+    - pivault-backup.timer
+  notify: Reload systemd for pivault
+
+- name: Apply unit changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable the nightly backup timer
+  ansible.builtin.systemd_service:
+    name: pivault-backup.timer
+    enabled: true
+    state: started
+
+# ---- start -------------------------------------------------------------------------------------
+# --wait returns once every service with a healthcheck is healthy (first start runs the
+# database migrations and, without PIVAULT_IMAGE, builds the image on the Pi: allow 15 min).
+- name: Start the stack
+  ansible.builtin.command:
+    argv: >-
+      {{ ['docker', 'compose', 'up', '--detach', '--remove-orphans', '--wait', '--wait-timeout', '900']
+         + ([] if pivault_effective_image | length > 0 else ['--build']) }}
+    chdir: "{{ pivault_dir }}/deploy"
+  register: pivault_compose_up
+  changed_when: pivault_compose_up.stderr is search('Recreate|Creat|Start')

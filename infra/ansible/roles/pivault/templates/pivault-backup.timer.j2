@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Run the PiVault backup every night
+
+[Timer]
+OnCalendar=*-*-* {{ pivault_backup_time }}:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

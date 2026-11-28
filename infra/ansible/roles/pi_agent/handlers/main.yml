@@ -1,0 +1,14 @@
+---
+- name: Create /run/pivault-agent now
+  ansible.builtin.command:
+    argv: [systemd-tmpfiles, --create, /etc/tmpfiles.d/pivault-agent.conf]
+  changed_when: true
+
+- name: Reload systemd for pivault-agent
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Restart pivault-agent
+  ansible.builtin.systemd_service:
+    name: pivault-agent.service
+    state: restarted

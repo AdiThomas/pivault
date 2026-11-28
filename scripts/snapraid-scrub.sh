@@ -6,6 +6,9 @@
 #   Runs from pivault-snapraid-scrub.timer (installed by the Ansible `snapraid` role).
 #   Shares the lock with backup.sh, so a scrub waits (up to 2 h) for a running backup.
 #
+# Does nothing (exit 0) in sdcard mode: PIVAULT_STORAGE_MODE from the environment or
+# /opt/pivault/deploy/.env (COMPOSE_DIR).
+#
 # Environment (or /etc/pivault/backup.env):
 #   SNAPRAID_SCRUB_PERCENT   share of the array to check per run, default 12
 #   SNAPRAID_SCRUB_AGE_DAYS  only blocks not checked for this many days, default 10
@@ -19,6 +22,14 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$SCRIPT_DIR/lib.sh"
 
 load_env "${PIVAULT_BACKUP_ENV:-/etc/pivault/backup.env}"
+
+COMPOSE_DIR=${COMPOSE_DIR:-/opt/pivault/deploy}
+STORAGE_MODE=${PIVAULT_STORAGE_MODE:-$(env_get "$COMPOSE_DIR/.env" PIVAULT_STORAGE_MODE)}
+if [ "${STORAGE_MODE:-pool}" != pool ]; then
+  log "scrub: skipped (${STORAGE_MODE} mode, no SnapRAID array)"
+  exit 0
+fi
+command -v snapraid >/dev/null 2>&1 || die "snapraid is not installed (run the Ansible snapraid role)"
 
 STATE_DIR=${PIVAULT_STATE_DIR:-/var/lib/pivault}
 SNAPRAID_LOG=${PIVAULT_SNAPRAID_LOG:-/var/log/pivault-snapraid.log}

@@ -1,17 +1,30 @@
 name: mobile-ci
 on:
   push:
+    branches: [main]
     paths: ["mobile/**", ".github/workflows/mobile-ci.yml"]
   pull_request:
-    paths: ["mobile/**"]
+    paths: ["mobile/**", ".github/workflows/mobile-ci.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   typecheck:
     runs-on: ubuntu-latest
-    defaults: { run: { working-directory: mobile } }
+    defaults:
+      run:
+        working-directory: mobile
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 22 }
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
       - run: npm ci
       - run: npx tsc --noEmit

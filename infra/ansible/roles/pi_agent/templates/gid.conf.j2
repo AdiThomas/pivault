@@ -1,0 +1,7 @@
+# {{ ansible_managed }}
+# Host-specific settings for pivault-agent (scripts/pi-bootstrap.sh writes the same file).
+[Service]
+# The socket is chowned to this group; the api container joins it via group_add.
+Environment=PIVAULT_AGENT_SOCKET_GID={{ pivault_agent_gid }}
+# Never delete /run/pivault-agent on stop: the api container bind-mounts that directory.
+RuntimeDirectoryPreserve=yes

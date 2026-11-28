@@ -1,0 +1,161 @@
+---
+# Host-side pi-agent: a root service with a fixed allowlist of actions, reachable only through
+# the Unix socket /run/pivault-agent/agent.sock (root:pivault 0660). The api container joins
+# the `pivault` group by number (group_add in docker-compose.yml), nothing else can talk to it.
+# scripts/pi-bootstrap.sh does the same steps without Ansible; keep the two in step.
+
+- name: Check that the PiVault checkout exists (the pivault role creates it)
+  ansible.builtin.stat:
+    path: "{{ pivault_dir }}/pi-agent/pyproject.toml"
+  register: pi_agent_source
+
+- name: Stop when there is no pi-agent source
+  ansible.builtin.assert:
+    that: pi_agent_source.stat.exists
+    fail_msg: "{{ pivault_dir }}/pi-agent is missing; run the pivault role first (--tags pivault)."
+    quiet: true
+
+- name: Create the pivault group with a fixed gid
+  ansible.builtin.group:
+    name: pivault
+    gid: "{{ pivault_agent_gid }}"
+    system: true
+
+# Created at boot and never removed, so the api container's bind mount of this directory keeps
+# pointing at the live directory across agent restarts.
+- name: Keep /run/pivault-agent across reboots (tmpfiles.d)
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/pivault-agent.conf
+    content: |
+      # Managed by Ansible (PiVault, role pi_agent).
+      d /run/pivault-agent 0755 root pivault -
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Create /run/pivault-agent now
+
+- name: Create the state directory
+  ansible.builtin.file:
+    path: /var/lib/pivault
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# The agent opens these with O_NOFOLLOW for the backup / SnapRAID jobs it starts.
+- name: Create the job log files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: touch
+    owner: root
+    group: root
+    mode: "0640"
+    modification_time: preserve
+    access_time: preserve
+  loop:
+    - /var/log/pivault-backup.log
+    - /var/log/pivault-snapraid.log
+
+- name: Install python3-venv
+  ansible.builtin.apt:
+    name: python3-venv
+    state: present
+
+- name: Read the git tree id of pi-agent/ in the checkout
+  ansible.builtin.command:
+    argv: [git, -c, "safe.directory={{ pivault_dir }}", -C, "{{ pivault_dir }}", rev-parse, "HEAD:pi-agent"]
+  register: pi_agent_want_rev
+  changed_when: false
+  check_mode: false
+
+- name: Read the revision the venv was built from
+  ansible.builtin.slurp:
+    src: "{{ pivault_dir }}/pi-agent/.venv/.installed-rev"
+  register: pi_agent_have_rev
+  failed_when: false
+
+- name: Create the virtualenv (root-owned; the service runs as root)
+  ansible.builtin.command:
+    argv: [python3, -m, venv, "{{ pivault_dir }}/pi-agent/.venv"]
+    creates: "{{ pivault_dir }}/pi-agent/.venv/bin/python"
+
+# Same stamp file as scripts/deploy.sh and scripts/pi-bootstrap.sh.
+- name: Install pi-agent into the virtualenv when its source changed
+  ansible.builtin.command:
+    argv:
+      - "{{ pivault_dir }}/pi-agent/.venv/bin/pip"
+      - install
+      - --quiet
+      - --upgrade
+      - "{{ pivault_dir }}/pi-agent"
+  when: >-
+    pi_agent_have_rev.content is not defined
+    or (pi_agent_have_rev.content | b64decode | trim) != pi_agent_want_rev.stdout
+  changed_when: true
+  notify: Restart pivault-agent
+
+- name: Record the installed revision
+  ansible.builtin.copy:
+    dest: "{{ pivault_dir }}/pi-agent/.venv/.installed-rev"
+    content: "{{ pi_agent_want_rev.stdout }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Look for the unit file shipped with pi-agent
+  ansible.builtin.stat:
+    path: "{{ pivault_dir }}/pi-agent/deploy/pivault-agent.service"
+  register: pi_agent_repo_unit
+
+- name: Install the unit file shipped with pi-agent
+  ansible.builtin.copy:
+    src: "{{ pivault_dir }}/pi-agent/deploy/pivault-agent.service"
+    dest: /etc/systemd/system/pivault-agent.service
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  when: pi_agent_repo_unit.stat.exists
+  notify:
+    - Reload systemd for pivault-agent
+    - Restart pivault-agent
+
+- name: Install a minimal unit file (pi-agent/deploy has none)
+  ansible.builtin.template:
+    src: pivault-agent.service.j2
+    dest: /etc/systemd/system/pivault-agent.service
+    owner: root
+    group: root
+    mode: "0644"
+  when: not pi_agent_repo_unit.stat.exists
+  notify:
+    - Reload systemd for pivault-agent
+    - Restart pivault-agent
+
+- name: Create the drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/pivault-agent.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the drop-in (socket group, keep the runtime directory)
+  ansible.builtin.template:
+    src: gid.conf.j2
+    dest: /etc/systemd/system/pivault-agent.service.d/gid.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify:
+    - Reload systemd for pivault-agent
+    - Restart pivault-agent
+
+- name: Apply unit changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start pivault-agent
+  ansible.builtin.systemd_service:
+    name: pivault-agent.service
+    enabled: true
+    state: started

@@ -1,5 +1,5 @@
-# PiVault stack. Run from this folder:
-#   docker compose up -d                          # app only
+# PiVault stack. Run from this folder (deploy/SETUP.md walks through the first start):
+#   docker compose up -d --build                  # app only (builds the backend image on the Pi)
 #   docker compose --profile monitoring up -d     # + Prometheus, node-exporter, Grafana
 # (or set COMPOSE_PROFILES=monitoring in .env so every plain `docker compose` command includes it)
 #
@@ -24,6 +24,8 @@ x-backend: &backend
   image: ${PIVAULT_IMAGE:-pivault-api:local}
   # PIVAULT_ENV_FILE only exists so CI can validate this file without a real .env.
   env_file: ${PIVAULT_ENV_FILE:-.env}
+  # Required in .env: no default, so a missing setting can never put data in the wrong place.
+  # sdcard mode: /srv/pivault/storage   pool mode: /mnt/storage (mergerfs)
   restart: unless-stopped
   depends_on:
     postgres: { condition: service_healthy }
@@ -39,7 +41,7 @@ services:
       PIVAULT_RUN_MIGRATIONS: "true"
       PIVAULT_AGENT_SOCKET: /run/pivault-agent/agent.sock
     volumes:
-      - ${STORAGE_PATH:-/mnt/storage}:/data
+      - ${STORAGE_PATH:?set STORAGE_PATH in .env}:/data
       # Unix socket of the host pi-agent (root:pivault 0660). Only the API gets it.
       - /run/pivault-agent:/run/pivault-agent
     # Supplementary group = the host `pivault` group that owns the agent socket.
@@ -59,7 +61,7 @@ services:
       <<: *backend-env
       PIVAULT_RUN_MIGRATIONS: "false"
     volumes:
-      - ${STORAGE_PATH:-/mnt/storage}:/data
+      - ${STORAGE_PATH:?set STORAGE_PATH in .env}:/data
     mem_limit: 1536m
     healthcheck:
       # ARQ writes a heartbeat key to Redis; --check exits non-zero when it is missing.
@@ -77,8 +79,9 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: pivault
     volumes:
-      # Keep the database on one SSD directly, never on the mergerfs pool or the SD card.
-      - ${POSTGRES_PATH:-/mnt/disk1/postgres}:/var/lib/postgresql/data
+      # sdcard mode: /srv/pivault/postgres. pool mode: /mnt/disk1/postgres, directly on one SSD,
+      # never on the mergerfs pool (scripts/migrate-to-pool.sh moves it).
+      - ${POSTGRES_PATH:?set POSTGRES_PATH in .env}:/var/lib/postgresql/data
     shm_size: 128m
     mem_limit: 1g
     healthcheck:
@@ -114,8 +117,10 @@ services:
     env_file: ${PIVAULT_ENV_FILE:-.env}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      # Built web app (web/dist), served at /.
-      - ../web/dist:/srv/web:ro
+      # The web app is not built yet. When web/dist exists, add it back here:
+      #   - ../web/dist:/srv/web:ro
+      # (a bind mount of a missing directory makes Docker create an empty root-owned one, or
+      # fail on some setups) and add a file_server block to the Caddyfile.
       - caddy_data:/data
       - caddy_config:/config
       # Lets Caddy fetch the HTTPS certificate for your *.ts.net name from Tailscale.
@@ -144,8 +149,8 @@ services:
       - --storage.tsdb.retention.size=4GB
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      # On an SSD, not a named volume: named volumes live on the SD card. Owner must be uid 65534.
-      - ${MONITORING_PATH:-/mnt/disk1/monitoring}/prometheus:/prometheus
+      # A host path so it moves to an SSD with the rest of the data. Owner must be uid 65534.
+      - ${MONITORING_PATH:-/srv/pivault/monitoring}/prometheus:/prometheus
     depends_on: [api, node-exporter]
     mem_limit: 512m
     healthcheck:
@@ -211,7 +216,7 @@ services:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
       # Owner must be uid 472.
-      - ${MONITORING_PATH:-/mnt/disk1/monitoring}/grafana:/var/lib/grafana
+      - ${MONITORING_PATH:-/srv/pivault/monitoring}/grafana:/var/lib/grafana
     depends_on: [prometheus]
     mem_limit: 384m
     healthcheck:

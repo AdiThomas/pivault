@@ -17,15 +17,22 @@
     group: root
     mode: "0644"
 
+# scripts/pi-bootstrap.sh writes the one-line format; remove it so apt has one source.
+- name: Remove a one-line Docker source list
+  ansible.builtin.file:
+    path: /etc/apt/sources.list.d/docker.list
+    state: absent
+
 - name: Add Docker's apt repository
-  ansible.builtin.apt_repository:
-    repo: >-
-      deb [arch={{ docker_apt_arch[ansible_facts['architecture']] | default('arm64') }}
-      signed-by=/etc/apt/keyrings/docker.asc]
-      https://download.docker.com/linux/debian {{ ansible_facts['distribution_release'] }} stable
-    filename: docker
+  ansible.builtin.deb822_repository:
+    name: docker
+    types: [deb]
+    uris: https://download.docker.com/linux/debian
+    suites: ["{{ ansible_facts['distribution_release'] }}"]
+    components: [stable]
+    architectures: ["{{ docker_apt_arch[ansible_facts['architecture']] | default('arm64') }}"]
+    signed_by: /etc/apt/keyrings/docker.asc
     state: present
-    update_cache: true
 
 - name: Install Docker Engine and the Compose plugin
   ansible.builtin.apt:
@@ -36,6 +43,7 @@
       - docker-buildx-plugin
       - docker-compose-plugin
     state: present
+    update_cache: true
 
 - name: Cap container logs by default
   ansible.builtin.copy:
@@ -58,18 +66,29 @@
     group: root
     mode: "0755"
 
-# Without this, a boot with a missing SSD would start the containers on empty directories on
-# the SD card. With it, Docker waits for the mounts and stays down if they fail.
-- name: Make Docker wait for the storage mounts
+# Pool mode: without this, a boot with a missing SSD would start the containers on empty
+# directories on the SD card. With it, Docker waits for the mounts and stays down if they fail.
+# sdcard mode: nothing to wait for, so the drop-in is removed.
+- name: Make Docker wait for the storage mounts (pool mode)
   ansible.builtin.copy:
     dest: /etc/systemd/system/docker.service.d/10-pivault-mounts.conf
     content: |
       # Managed by Ansible (PiVault, role docker).
       [Unit]
-      RequiresMountsFor={{ pivault_pool_path }} {{ pivault_postgres_path | dirname }}
+      RequiresMountsFor={{ pivault_pool_path }} {{ pivault_pool_postgres_path | dirname }}
     owner: root
     group: root
     mode: "0644"
+  when: pivault_storage_mode == 'pool'
+  notify:
+    - Reload systemd for docker
+    - Restart docker
+
+- name: Remove the storage mount dependency (sdcard mode)
+  ansible.builtin.file:
+    path: /etc/systemd/system/docker.service.d/10-pivault-mounts.conf
+    state: absent
+  when: pivault_storage_mode != 'pool'
   notify:
     - Reload systemd for docker
     - Restart docker

@@ -18,9 +18,9 @@ data {{ disk.name }} {{ disk.path }}/
 exclude *.unrecoverable
 exclude /lost+found/
 # Live database files change constantly; they are covered by the nightly pg_dump instead.
-exclude /{{ pivault_postgres_path | basename }}/
+exclude /{{ pivault_pool_postgres_path | basename }}/
 # Prometheus and Grafana data (monitoring profile).
-exclude /{{ pivault_monitoring_path | basename }}/
+exclude /{{ pivault_pool_monitoring_path | basename }}/
 # Upload scratch space.
 exclude /pivault/tmp/
 exclude *.partial

@@ -1,0 +1,15 @@
+# {{ ansible_managed }}
+# Fallback unit, used only while pi-agent/deploy/pivault-agent.service does not exist.
+[Unit]
+Description=PiVault host agent (allowlisted actions over a Unix socket)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={{ pivault_dir }}/pi-agent/.venv/bin/pivault-agent
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

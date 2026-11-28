@@ -7,10 +7,11 @@
 #
 # Steps (a failed step never stops the later ones; the exit code is non-zero if any step failed):
 #   1. pg_dump (custom format) into $STORAGE/pivault/db-dumps, dumps older than 14 days removed.
-#   2. `snapraid diff`, then `snapraid sync`. If more than SNAPRAID_DELETE_THRESHOLD files have
+#   2. pool mode only: `snapraid diff`, then `snapraid sync`. If more than SNAPRAID_DELETE_THRESHOLD files have
 #      disappeared since the last sync, the sync is SKIPPED with a warning: syncing would make
 #      parity forget those files, so a mass deletion should be looked at by a human first.
-#      This is the only place the nightly sync happens.
+#      This is the only place the nightly sync happens. In sdcard mode (no SSDs yet) this step
+#      is skipped and logged; it is not a failure.
 #   3. restic backup + forget (7 daily / 4 weekly / 12 monthly) + prune for each RESTIC_REPOS entry.
 #
 # Configuration: /etc/pivault/backup.env (mode 0600), or the environment:
@@ -19,8 +20,9 @@
 #   B2_ACCOUNT_ID, B2_ACCOUNT_KEY   for b2: repositories
 #   SNAPRAID_DELETE_THRESHOLD   default 50
 #   DUMP_KEEP_DAYS              default 14
-#   STORAGE                     default /mnt/storage
 #   COMPOSE_DIR                 default /opt/pivault/deploy
+#   STORAGE                     default: STORAGE_PATH from $COMPOSE_DIR/.env, else /mnt/storage
+#   PIVAULT_STORAGE_MODE        sdcard|pool, default: from $COMPOSE_DIR/.env, else pool
 #
 # Status for the Pi tab in the app (read by pi-agent):
 #   /var/lib/pivault/backup-status.json and /var/lib/pivault/snapraid-status.json
@@ -34,8 +36,11 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 load_env "${PIVAULT_BACKUP_ENV:-/etc/pivault/backup.env}"
 
-STORAGE=${STORAGE:-/mnt/storage}
 COMPOSE_DIR=${COMPOSE_DIR:-/opt/pivault/deploy}
+STORAGE=${STORAGE:-$(env_get "$COMPOSE_DIR/.env" STORAGE_PATH)}
+STORAGE=${STORAGE:-/mnt/storage}
+STORAGE_MODE=${PIVAULT_STORAGE_MODE:-$(env_get "$COMPOSE_DIR/.env" PIVAULT_STORAGE_MODE)}
+STORAGE_MODE=${STORAGE_MODE:-pool}
 STATE_DIR=${PIVAULT_STATE_DIR:-/var/lib/pivault}
 LOG_FILE=${PIVAULT_BACKUP_LOG:-/var/log/pivault-backup.log}
 SNAPRAID_LOG=${PIVAULT_SNAPRAID_LOG:-/var/log/pivault-snapraid.log}
@@ -166,7 +171,17 @@ restic_repo() {
 
 # ---- run ---------------------------------------------------------------------------------------
 write_status "$BACKUP_STATUS" running
-log "== backup start"
+log "== backup start (storage $STORAGE, $STORAGE_MODE mode)"
+
+# Never back up an empty directory: forget/prune would slowly age the good snapshots out.
+if [ "$STORAGE_MODE" = pool ] && ! mountpoint -q "$STORAGE"; then
+  failures+=("$STORAGE is not mounted")
+  exit 1
+fi
+if [ ! -d "$STORAGE/pivault/originals" ]; then
+  failures+=("$STORAGE/pivault/originals does not exist")
+  exit 1
+fi
 
 log "-- database dump"
 if ! dump_database; then
@@ -174,7 +189,13 @@ if ! dump_database; then
   failures+=("database dump")
 fi
 
-if command -v snapraid >/dev/null 2>&1; then
+if [ "$STORAGE_MODE" != pool ]; then
+  log "-- snapraid: skipped ($STORAGE_MODE mode, no parity disk yet)"
+elif ! command -v snapraid >/dev/null 2>&1; then
+  log "-- snapraid is not installed (pool mode needs it: run the Ansible snapraid role)"
+  failures+=("snapraid missing")
+  write_status "$SNAPRAID_STATUS" failed "snapraid is not installed"
+else
   log "-- snapraid (details in $SNAPRAID_LOG)"
   write_status "$SNAPRAID_STATUS" running
   snap_rc=0
@@ -193,8 +214,6 @@ if command -v snapraid >/dev/null 2>&1; then
       write_status "$SNAPRAID_STATUS" failed "$snapraid_note"
       ;;
   esac
-else
-  log "-- snapraid not installed; skipping parity sync"
 fi
 
 if [ ${#REPOS[@]} -eq 0 ]; then

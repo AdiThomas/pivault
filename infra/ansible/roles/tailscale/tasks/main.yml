@@ -12,19 +12,27 @@
     group: root
     mode: "0644"
 
+# scripts/pi-bootstrap.sh writes the one-line format; remove it so apt has one source.
+- name: Remove a one-line Tailscale source list
+  ansible.builtin.file:
+    path: /etc/apt/sources.list.d/tailscale.list
+    state: absent
+
 - name: Add the Tailscale apt repository
-  ansible.builtin.apt_repository:
-    repo: >-
-      deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg]
-      https://pkgs.tailscale.com/stable/debian {{ ansible_facts['distribution_release'] }} main
-    filename: tailscale
+  ansible.builtin.deb822_repository:
+    name: tailscale
+    types: [deb]
+    uris: https://pkgs.tailscale.com/stable/debian
+    suites: ["{{ ansible_facts['distribution_release'] }}"]
+    components: [main]
+    signed_by: /usr/share/keyrings/tailscale-archive-keyring.gpg
     state: present
-    update_cache: true
 
 - name: Install Tailscale
   ansible.builtin.apt:
     name: tailscale
     state: present
+    update_cache: true
 
 - name: Enable and start tailscaled
   ansible.builtin.systemd_service:

@@ -7,10 +7,29 @@
 pivault_user: "{{ ansible_user }}"
 pivault_timezone: America/Toronto
 # Only this network may reach SSH on the LAN side. Everything arriving on tailscale0 is allowed.
-pivault_lan_cidr: 192.168.1.0/24
+# Default: the network of the Pi's default route (e.g. 192.168.1.0/24), so a home LAN with a
+# different range does not lock you out when ufw is switched on.
+pivault_lan_cidr: "{{ ansible_facts['default_ipv4']['network'] }}/{{ ansible_facts['default_ipv4']['prefix'] }}"
 pivault_journald_max_use: 200M
 
-# ---- disks -------------------------------------------------------------------------------------
+# ---- storage mode ------------------------------------------------------------------------------
+# sdcard: everything lives on the microSD card under /srv/pivault (use this until the SSDs
+#         arrive). The disks and snapraid roles are skipped.
+# pool:   final layout: 2 data SSDs pooled with mergerfs at /mnt/storage, 1 SnapRAID parity SSD,
+#         Postgres on /mnt/disk1/postgres. Move existing data with scripts/migrate-to-pool.sh
+#         BEFORE switching this to pool (deploy/SETUP.md, "When the drives arrive").
+pivault_storage_mode: sdcard
+
+pivault_sdcard_root: /srv/pivault
+pivault_pool_postgres_path: /mnt/disk1/postgres
+pivault_pool_monitoring_path: /mnt/disk1/monitoring
+
+# Effective paths for the current mode. Everything else uses these.
+pivault_storage_path: "{{ pivault_pool_path if pivault_storage_mode == 'pool' else pivault_sdcard_root ~ '/storage' }}"
+pivault_postgres_path: "{{ pivault_pool_postgres_path if pivault_storage_mode == 'pool' else pivault_sdcard_root ~ '/postgres' }}"
+pivault_monitoring_path: "{{ pivault_pool_monitoring_path if pivault_storage_mode == 'pool' else pivault_sdcard_root ~ '/monitoring' }}"
+
+# ---- disks (pool mode only) --------------------------------------------------------------------
 # Filesystem UUIDs from `lsblk -f` (README: "Find the disk UUIDs"). The playbook refuses to run
 # while a REPLACE-... placeholder is left, or when a UUID is not attached to the Pi.
 pivault_data_disks:
@@ -28,23 +47,20 @@ pivault_pool_path: /mnt/storage
 pivault_mergerfs_opts: >-
   allow_other,use_ino,cache.files=off,dropcacheonclose=true,category.create=mfs,moveonenospc=true,minfreespace=10G,fsname=mergerfs
 
-# Postgres lives directly on the first data disk, outside the pool and outside SnapRAID.
-pivault_postgres_path: /mnt/disk1/postgres
-pivault_monitoring_path: /mnt/disk1/monitoring
 # uid/gid of the `pivault` user inside the backend image.
 pivault_app_uid: 1000
 pivault_app_gid: 1000
 
 # ---- application -------------------------------------------------------------------------------
-pivault_repo_url: https://github.com/CHANGE-ME/pivault.git
+# Your GitHub repository. A private repo needs a deploy key or token on the Pi (deploy/SETUP.md).
+pivault_repo_url: https://github.com/AdiThomas/pivault.git
 pivault_dir: /opt/pivault
 # Git tag/branch/commit to check out. Empty = `main` on the first run, afterwards leave the
 # checkout alone (the GitHub deploy job moves it). Pin with: -e pivault_version=v1.2.0
 pivault_version: ""
-# Image for api + worker. Empty = keep PIVAULT_IMAGE already in deploy/.env (the deploy job
-# writes it), or pivault_default_image on the first run.
+# Image for api + worker. Empty = keep PIVAULT_IMAGE already in deploy/.env (the release deploy
+# job writes it); if there is none either, the image is built on the Pi from ../backend.
 pivault_image: ""
-pivault_default_image: ghcr.io/change-me/pivault-api:latest
 # Empty = ask tailscaled for this machine's MagicDNS name (pivault.<tailnet>.ts.net).
 pivault_host: ""
 pivault_tailscale_hostname: "{{ inventory_hostname }}"

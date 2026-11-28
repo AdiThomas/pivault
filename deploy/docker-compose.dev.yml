@@ -1,7 +1,8 @@
-# Local development on your PC (no Caddy, no Tailscale, no pi-agent):
+# Local development on your PC (Windows: Docker Desktop; no Caddy, no Tailscale, no pi-agent):
 #   cp .env.example .env    # fill in POSTGRES_PASSWORD, PIVAULT_JWT_SECRET, admin email/password
-#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build api worker postgres redis
-# API docs: http://localhost:8000/docs. Point Expo Go at http://<your-PC-LAN-IP>:8000
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+# Starts api + worker + postgres + redis. API docs: http://localhost:8000/docs
+# Point Expo Go at http://<your-PC-LAN-IP>:8000
 #
 # `!override` replaces a list from docker-compose.yml instead of merging into it, and `!reset`
 # drops a value. Both need Docker Compose 2.24 or newer.
@@ -10,7 +11,8 @@ services:
     ports: ["8000:8000"]
     environment:
       PIVAULT_AGENT_FAKE: "true" # canned Pi stats instead of the host agent socket
-      PIVAULT_AUTO_CREATE_TABLES: "true"
+      # Migrations run in the entrypoint (PIVAULT_RUN_MIGRATIONS=true on the api), same as the Pi.
+      PIVAULT_AUTO_CREATE_TABLES: "false"
       PIVAULT_COOKIE_SECURE: "false" # plain http on localhost
     # Only the storage dir: /run/pivault-agent does not exist on a PC.
     volumes: !override
@@ -19,7 +21,7 @@ services:
     mem_limit: !reset null
   worker:
     environment:
-      PIVAULT_AUTO_CREATE_TABLES: "true"
+      PIVAULT_AUTO_CREATE_TABLES: "false"
     volumes: !override
       - ./dev-data/storage:/data
     mem_limit: !reset null
@@ -27,3 +29,6 @@ services:
     volumes: !override
       - ./dev-data/postgres:/var/lib/postgresql/data
     mem_limit: !reset null
+  # Caddy needs Tailscale; keep it out of a plain `up` on the PC.
+  caddy:
+    profiles: [pi-only]

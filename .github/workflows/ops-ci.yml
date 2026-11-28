@@ -1,0 +1,39 @@
+name: ops-ci
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+      - "deploy/**"
+      - "scripts/**"
+      - ".github/workflows/**"
+  pull_request:
+    paths:
+      - "infra/**"
+      - "deploy/**"
+      - "scripts/**"
+      - ".github/workflows/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the tools
+        run: pip install ansible ansible-lint shellcheck-py actionlint-py
+      - name: Install the Ansible collections
+        working-directory: infra/ansible
+        run: ansible-galaxy collection install -r requirements.yml
+      # One script runs the same checks locally and here.
+      - name: shellcheck, bash -n, actionlint, ansible-lint, syntax check (both storage modes), compose config
+        run: scripts/check.sh shell workflows ansible compose

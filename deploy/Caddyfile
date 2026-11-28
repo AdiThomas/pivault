@@ -1,14 +1,27 @@
-# PIVAULT_HOST is your Pi's Tailscale name, e.g. pivault.tail1234.ts.net
+# PIVAULT_HOST is your Pi's Tailscale name, e.g. pivault.tail1234.ts.net. Caddy gets the HTTPS
+# certificate for it from tailscaled (socket mounted in docker-compose.yml); that only works
+# once MagicDNS and HTTPS Certificates are enabled in the Tailscale admin console.
 {$PIVAULT_HOST} {
 	encode zstd gzip
-	request_body {
-		max_size 10GB
-	}
-	reverse_proxy api:8000 {
-		# Large uploads from the phone can take a while.
-		transport http {
-			read_timeout 30m
-			write_timeout 30m
+
+	# The API (and the resumable upload endpoints under /api/uploads).
+	handle /api/* {
+		request_body {
+			max_size 10GB
 		}
+		reverse_proxy api:8000 {
+			# Large uploads from the phone can take a while.
+			transport http {
+				read_timeout 30m
+				write_timeout 30m
+			}
+		}
+	}
+
+	# Everything else, including /metrics, is NOT routed: Prometheus scrapes api:8000/metrics on
+	# the internal Docker network. When the web app exists, serve /srv/web here with
+	# `root * /srv/web` + `try_files {path} /index.html` + `file_server`.
+	handle {
+		respond "Not found" 404
 	}
 }

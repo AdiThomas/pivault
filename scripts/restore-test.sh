@@ -8,7 +8,8 @@
 #   -r REPO    restic repository (default: the first entry of RESTIC_REPOS)
 #
 # Reads /etc/pivault/backup.env like backup.sh (RESTIC_REPOS, RESTIC_PASSWORD, B2_* ...).
-# Environment: STORAGE (default /mnt/storage), COMPOSE_DIR (default /opt/pivault/deploy),
+# Environment: COMPOSE_DIR (default /opt/pivault/deploy), STORAGE (default: STORAGE_PATH from
+#   $COMPOSE_DIR/.env, else /mnt/storage; must be the path the backup was taken from),
 #   RESTORE_TMP_BASE (default $STORAGE/pivault/tmp, which SnapRAID and restic both skip).
 #
 # Exit code: 0 = every sampled file matched; 1 = a mismatch, a file that did not restore, or
@@ -21,12 +22,13 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$SCRIPT_DIR/lib.sh"
 
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; }
 
 load_env "${PIVAULT_BACKUP_ENV:-/etc/pivault/backup.env}"
 
-STORAGE=${STORAGE:-/mnt/storage}
 COMPOSE_DIR=${COMPOSE_DIR:-/opt/pivault/deploy}
+STORAGE=${STORAGE:-$(env_get "$COMPOSE_DIR/.env" STORAGE_PATH)}
+STORAGE=${STORAGE:-/mnt/storage}
 export RESTIC_CACHE_DIR=${RESTIC_CACHE_DIR:-/var/cache/pivault-restic}
 COUNT=20
 read -r -a REPOS <<<"${RESTIC_REPOS:-}"

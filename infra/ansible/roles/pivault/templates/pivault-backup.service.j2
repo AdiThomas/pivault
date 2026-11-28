@@ -1,0 +1,19 @@
+# {{ ansible_managed }}
+[Unit]
+Description=PiVault nightly backup (pg_dump, SnapRAID sync in pool mode, restic)
+Documentation=file://{{ pivault_dir }}/scripts/backup.sh
+ConditionPathExists={{ pivault_dir }}/scripts/backup.sh
+After=docker.service
+Wants=docker.service
+{% if pivault_storage_mode == 'pool' %}
+RequiresMountsFor={{ pivault_pool_path }} {{ pivault_parity_disk.path }}
+{% endif %}
+
+[Service]
+Type=oneshot
+ExecStart={{ pivault_dir }}/scripts/backup.sh
+# Exit code 75 = another backup was already running.
+SuccessExitStatus=75
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

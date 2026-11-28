@@ -5,13 +5,33 @@ on:
 
 permissions:
   contents: read
-  packages: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   image:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.name.outputs.image }}
     steps:
       - uses: actions/checkout@v4
+      # GHCR names must be lowercase; the GitHub owner name may not be.
+      - name: Image name
+        id: name
+        env:
+          OWNER: ${{ github.repository_owner }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          repo="ghcr.io/${OWNER,,}/pivault-api"
+          {
+            echo "repo=$repo"
+            echo "image=$repo:$TAG"
+          } >>"$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -24,8 +44,55 @@ jobs:
           context: backend
           platforms: linux/arm64
           push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           tags: |
-            ghcr.io/${{ github.repository_owner }}/pivault-api:${{ github.ref_name }}
-            ghcr.io/${{ github.repository_owner }}/pivault-api:latest
-  # Phase 3: add a deploy job that joins the tailnet (tailscale/github-action)
-  # and runs `docker compose pull && docker compose up -d` on the Pi over SSH.
+            ${{ steps.name.outputs.image }}
+            ${{ steps.name.outputs.repo }}:latest
+
+  # The deploy job runs only when the Tailscale secrets exist; without them it is skipped
+  # (not failed), so a fork or a fresh repo can still cut releases.
+  check-deploy:
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        env:
+          TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+          PIVAULT_SSH_HOST: ${{ secrets.PIVAULT_SSH_HOST }}
+          PIVAULT_SSH_USER: ${{ secrets.PIVAULT_SSH_USER }}
+        run: |
+          if [ -n "$TS_OAUTH_CLIENT_ID" ] && [ -n "$TS_OAUTH_SECRET" ] &&
+            [ -n "$PIVAULT_SSH_HOST" ] && [ -n "$PIVAULT_SSH_USER" ]; then
+            echo "enabled=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >>"$GITHUB_OUTPUT"
+            echo "::notice::Deploy skipped: set TS_OAUTH_CLIENT_ID, TS_OAUTH_SECRET, PIVAULT_SSH_HOST and PIVAULT_SSH_USER to deploy releases to the Pi."
+          fi
+
+  deploy:
+    needs: [image, check-deploy]
+    if: needs.check-deploy.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Joins the tailnet as an ephemeral node tagged tag:ci. The tailnet policy must allow
+      # tag:ci to reach the Pi on port 22 (and, for Tailscale SSH, an "ssh" rule for tag:ci).
+      - uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+      # Tailscale SSH on the Pi (`tailscale set --ssh`) authenticates by tailnet identity, so no
+      # key is needed; deploy.sh is piped over stdin and rolls back if the api is not healthy.
+      - name: Deploy over Tailscale SSH
+        env:
+          HOST: ${{ secrets.PIVAULT_SSH_HOST }}
+          SSH_USER: ${{ secrets.PIVAULT_SSH_USER }}
+          TAG: ${{ github.ref_name }}
+          IMAGE: ${{ needs.image.outputs.image }}
+        run: |
+          ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=30 \
+            "$SSH_USER@$HOST" bash -s -- "$TAG" "$IMAGE" <scripts/deploy.sh

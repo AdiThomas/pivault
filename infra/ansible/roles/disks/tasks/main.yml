@@ -74,23 +74,4 @@
   changed_when: false
   check_mode: false
 
-- name: Create the PiVault data directories on the pool
-  ansible.builtin.file:
-    path: "{{ pivault_pool_path }}/{{ item }}"
-    state: directory
-    owner: "{{ pivault_app_uid }}"
-    group: "{{ pivault_app_gid }}"
-    mode: "0750"
-  loop:
-    - pivault
-    - pivault/originals
-    - pivault/thumbs
-    - pivault/files
-    - pivault/tmp
-    - pivault/db-dumps
-
-# No owner or mode here: the postgres image takes ownership of its data directory on first start.
-- name: Create the Postgres data directory on the first data disk
-  ansible.builtin.file:
-    path: "{{ pivault_postgres_path }}"
-    state: directory
+# The data and Postgres directories are created by the pivault role (both storage modes).

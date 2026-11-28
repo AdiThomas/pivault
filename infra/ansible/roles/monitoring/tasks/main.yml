@@ -1,0 +1,45 @@
+---
+# Optional Prometheus + node-exporter + Grafana (Compose profile `monitoring`). Enabled with
+# pivault_monitoring_enabled: true; the pivault role then sets COMPOSE_PROFILES=monitoring.
+
+- name: Check that a Grafana password is set
+  ansible.builtin.assert:
+    that: pivault_grafana_password | length >= 8
+    fail_msg: Set vault_grafana_password (8+ characters) in group_vars/vault.yml.
+    quiet: true
+  no_log: true
+
+- name: Create the monitoring data directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.uid }}"
+    group: "{{ item.uid }}"
+    mode: "0755"
+  loop:
+    - { path: "{{ pivault_monitoring_path }}", uid: 0 }
+    # uid of the prometheus image (nobody) and of the grafana image.
+    - { path: "{{ pivault_monitoring_path }}/prometheus", uid: 65534 }
+    - { path: "{{ pivault_monitoring_path }}/grafana", uid: 472 }
+  loop_control:
+    label: "{{ item.path }}"
+
+- name: Read the Tailscale serve configuration
+  ansible.builtin.command:
+    argv: [tailscale, serve, status, --json]
+  register: monitoring_serve_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# Grafana listens on 127.0.0.1:3000 only; Tailscale serves it on https://<host>:8443.
+- name: Publish Grafana on the tailnet
+  ansible.builtin.command:
+    argv:
+      - tailscale
+      - serve
+      - --bg
+      - "--https={{ pivault_grafana_https_port }}"
+      - http://127.0.0.1:3000
+  when: (':' ~ pivault_grafana_https_port) not in monitoring_serve_status.stdout | default('')
+  changed_when: true
