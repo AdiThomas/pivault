@@ -1,6 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import * as MediaLibrary from 'expo-media-library/legacy';
+import { router } from 'expo-router';
 import { useCallback, useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -8,6 +9,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { runBackup, syncBackgroundRegistration, useBackup } from '../../lib/backup';
 import { type BackupSettings, getSettings, ledger, setSettings } from '../../lib/ledger';
 import { colors, radius, space } from '../../lib/theme';
+import { useTransferSummary } from '../../lib/transfers';
 
 function ProgressBar({ value }: { value: number }) {
   return (
@@ -24,6 +26,7 @@ export default function Backup() {
   const [total, setTotal] = useState<number | null>(null);
   const [done, setDone] = useState(ledger.count());
   const [permission, requestPermission] = MediaLibrary.usePermissions();
+  const transfers = useTransferSummary();
 
   const refreshCounts = useCallback(async () => {
     if (!permission?.granted) return;
@@ -101,6 +104,25 @@ export default function Backup() {
         </View>
       )}
 
+      <Pressable
+        style={({ pressed }) => [styles.group, styles.transfersRow, pressed && { opacity: 0.8 }]}
+        onPress={() => router.push('/transfers')}
+      >
+        <Ionicons name="swap-vertical" size={20} color={colors.accent} />
+        <View style={{ flex: 1 }}>
+          <Text style={styles.settingLabel}>Transfers</Text>
+          <Text style={styles.settingHint}>
+            {transfers.active
+              ? `${transfers.active} active · ${Math.round(transfers.ratio * 100)}%`
+              : transfers.failed
+                ? `${transfers.failed} failed — tap to retry`
+                : 'Uploads, downloads and large videos'}
+          </Text>
+        </View>
+        {transfers.failed > 0 && <View style={styles.dot} />}
+        <Ionicons name="chevron-forward" size={18} color={colors.textDim} />
+      </Pressable>
+
       <View style={styles.group}>
         <SettingRow label="Wi-Fi only" value={settings.wifiOnly} onChange={(v) => update({ wifiOnly: v })} />
         <SettingRow label="Include videos" value={settings.includeVideos} onChange={(v) => update({ includeVideos: v })} />
@@ -171,5 +193,7 @@ const styles = StyleSheet.create({
     gap: space(3),
   },
   settingLabel: { color: colors.text, fontSize: 16 },
+  transfersRow: { flexDirection: 'row', alignItems: 'center', gap: space(3), padding: space(4) },
+  dot: { width: 8, height: 8, borderRadius: 4, backgroundColor: colors.danger },
   settingHint: { color: colors.textDim, fontSize: 12, marginTop: 2 },
 });

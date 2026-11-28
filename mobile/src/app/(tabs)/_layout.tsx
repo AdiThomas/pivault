@@ -2,12 +2,16 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import { BlurView } from 'expo-blur';
 import { Redirect, Tabs } from 'expo-router';
 import { useEffect } from 'react';
-import { AppState, type ColorValue, StyleSheet } from 'react-native';
+import { AppState, type ColorValue, StyleSheet, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { TransferPill } from '../../components/TransferPill';
 
 import { useAuth } from '../../lib/auth';
 import { runBackup, syncBackgroundRegistration } from '../../lib/backup';
 import { getSettings } from '../../lib/ledger';
-import { colors } from '../../lib/theme';
+import { colors, space, TAB_BAR_HEIGHT } from '../../lib/theme';
+import { startTransfers } from '../../lib/transfers';
 
 type IconName = keyof typeof Ionicons.glyphMap;
 const icon =
@@ -18,14 +22,20 @@ const icon =
 
 export default function TabsLayout() {
   const session = useAuth((s) => s.session);
+  const insets = useSafeAreaInsets();
 
   useEffect(() => {
     if (!session) return;
+    // Resume anything interrupted last time (uploads continue from the server's tus offset).
+    startTransfers();
     syncBackgroundRegistration(getSettings().background).catch(() => {});
     // Opening the app is the most reliable backup trigger on iOS.
     runBackup().catch(() => {});
     const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') runBackup().catch(() => {});
+      if (state === 'active') {
+        startTransfers();
+        runBackup().catch(() => {});
+      }
     });
     return () => sub.remove();
   }, [session]);
@@ -33,6 +43,7 @@ export default function TabsLayout() {
   if (!session) return <Redirect href="/login" />;
 
   return (
+    <View style={{ flex: 1 }}>
     <Tabs
       screenOptions={{
         headerShown: false,
@@ -45,7 +56,10 @@ export default function TabsLayout() {
       <Tabs.Screen name="index" options={{ title: 'Photos', tabBarIcon: icon('images') }} />
       <Tabs.Screen name="files" options={{ title: 'Files', tabBarIcon: icon('folder') }} />
       <Tabs.Screen name="backup" options={{ title: 'Backup', tabBarIcon: icon('cloud-upload') }} />
+      <Tabs.Screen name="pi" options={{ title: 'Pi', tabBarIcon: icon('hardware-chip') }} />
       <Tabs.Screen name="settings" options={{ title: 'Settings', tabBarIcon: icon('settings') }} />
     </Tabs>
+    <TransferPill bottom={TAB_BAR_HEIGHT + insets.bottom + space(3)} />
+    </View>
   );
 }

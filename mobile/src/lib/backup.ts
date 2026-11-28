@@ -9,6 +9,8 @@ import { api, refreshTokens } from './api';
 import { getSession } from './auth';
 import { mimeFromName } from './format';
 import { getSettings, ledger } from './ledger';
+import { enqueueUpload, hasPendingBackup } from './transfers';
+import { TUS_THRESHOLD } from './tus';
 
 export const BACKUP_TASK = 'pivault-backup';
 const PAGE = 200;
@@ -75,7 +77,9 @@ async function doBackup({ maxUploads = Infinity }: { maxUploads?: number }) {
         sortBy: [[MediaLibrary.SortBy.creationTime, false]],
       });
       const known = ledger.has(page.assets.map((a) => a.id));
-      const unknown = page.assets.filter((a) => !known.has(a.id));
+      // Large videos handed to the transfer queue are in flight: don't queue them twice.
+      const inQueue = hasPendingBackup(page.assets.map((a) => a.id));
+      const unknown = page.assets.filter((a) => !known.has(a.id) && !inQueue.has(a.id));
       if (unknown.length) {
         // Ask the server which of these it already has (e.g. after reinstalling the app).
         const { missing } = await api.check(session.deviceId, unknown.map((a) => a.id));
@@ -107,6 +111,24 @@ async function uploadOne(asset: MediaLibrary.Asset, deviceId: string, retry = tr
   if (!info.localUri) return false;
   const session = await getSession();
   if (!session) return false;
+
+  // Big videos go through the persistent queue: resumable tus chunks, visible in Transfers,
+  // and they survive the app being killed. The queue marks the ledger when they finish.
+  const info2 = await FileSystem.getInfoAsync(info.localUri);
+  const size = info2.exists && !info2.isDirectory ? info2.size : 0;
+  if (size > TUS_THRESHOLD) {
+    await enqueueUpload({
+      uri: info.localUri,
+      name: asset.filename,
+      mime: mimeFromName(asset.filename),
+      size,
+      origin: 'backup',
+      mediaId: asset.id,
+      deviceAssetId: asset.id,
+      takenAt: new Date(asset.creationTime).toISOString(),
+    });
+    return true;
+  }
 
   const res = await FileSystem.uploadAsync(`${session.serverUrl}/api/assets`, info.localUri, {
     httpMethod: 'POST',

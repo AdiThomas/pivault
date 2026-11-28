@@ -1,14 +1,20 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import { router } from 'expo-router';
-import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useState } from 'react';
+import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { api } from '../../lib/api';
+import { Skeleton, type IconName } from '../../components/ui';
+import { api, errorMessage, logout as apiLogout } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { formatBytes } from '../../lib/format';
 import { ledger } from '../../lib/ledger';
+import { biometricInfo, faceIdEnabled, forgetStoredPassword, setFaceIdEnabled } from '../../lib/piAuth';
 import { colors, radius, space } from '../../lib/theme';
+import { stopTransfers, useTransferSummary } from '../../lib/transfers';
 
 export default function Settings() {
   const insets = useSafeAreaInsets();
@@ -16,6 +22,13 @@ export default function Settings() {
   const session = useAuth((s) => s.session);
   const me = useQuery({ queryKey: ['me'], queryFn: api.me });
   const stats = useQuery({ queryKey: ['stats'], queryFn: api.stats });
+
+  const transfers = useTransferSummary();
+  const [faceId, setFaceId] = useState(faceIdEnabled);
+  const [bio, setBio] = useState<{ available: boolean; label: string } | null>(null);
+  useEffect(() => {
+    void biometricInfo().then(setBio);
+  }, []);
 
   const s = stats.data;
   const used = s ? s.disk_total_bytes - s.disk_free_bytes : 0;
@@ -28,7 +41,10 @@ export default function Settings() {
         text: 'Log out',
         style: 'destructive',
         onPress: async () => {
-          await useAuth.getState().clear();
+          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+          stopTransfers();
+          await apiLogout(); // revokes the refresh token on the server, then clears the Keychain
+          await forgetStoredPassword();
           ledger.clear();
           qc.clear();
           router.replace('/login');
@@ -43,10 +59,16 @@ export default function Settings() {
 
       <View style={styles.card}>
         <Text style={styles.label}>Storage on your Pi</Text>
+        {stats.isLoading ? (
+          <Skeleton style={{ height: 34, width: '60%' }} />
+        ) : stats.isError ? (
+          <Text style={[styles.label, { color: colors.danger }]}>{errorMessage(stats.error)}</Text>
+        ) : (
         <Text style={styles.big}>
           {formatBytes(used)}
           <Text style={styles.dim}> of {s ? formatBytes(s.disk_total_bytes) : '…'}</Text>
         </Text>
+        )}
         <View style={styles.track}>
           <View style={[styles.fill, { width: `${Math.max(2, ratio * 100)}%` }]} />
         </View>
@@ -57,19 +79,58 @@ export default function Settings() {
         </View>
       </View>
 
+      <Text style={styles.groupTitle}>Library</Text>
       <View style={styles.group}>
-        <Row label="Account" value={me.data?.email ?? '…'} />
+        <NavRow icon="trash-outline" label="Trash" onPress={() => router.push('/trash')} />
+        <NavRow
+          icon="swap-vertical"
+          label="Transfers"
+          value={transfers.active ? `${transfers.active} active` : transfers.failed ? `${transfers.failed} failed` : undefined}
+          onPress={() => router.push('/transfers')}
+          last
+        />
+      </View>
+
+      <Text style={styles.groupTitle}>Security</Text>
+      <View style={styles.group}>
+        <View style={[styles.row, { borderBottomWidth: 0 }]}>
+          <Ionicons name="scan-outline" size={20} color={colors.accent} />
+          <View style={{ flex: 1 }}>
+            <Text style={styles.rowLabel}>{bio?.label ?? 'Face ID'} for Pi actions</Text>
+            <Text style={styles.hint}>
+              {bio && !bio.available
+                ? `${bio.label} isn’t set up on this iPhone; reboot and shut down will ask for your password.`
+                : 'Unlocks your saved password for reboot and shut down. The password is kept in the iOS Keychain.'}
+            </Text>
+          </View>
+          <Switch
+            value={faceId && !!bio?.available}
+            disabled={!bio?.available}
+            trackColor={{ true: colors.accent }}
+            onValueChange={(v) => {
+              Haptics.selectionAsync();
+              setFaceId(v);
+              void setFaceIdEnabled(v);
+            }}
+          />
+        </View>
+      </View>
+
+      <Text style={styles.groupTitle}>Account</Text>
+      <View style={styles.group}>
+        <Row label="Signed in as" value={me.data?.email ?? (me.isError ? 'Unavailable' : '…')} />
         <Row label="Server" value={session?.serverUrl.replace(/^https?:\/\//, '') ?? ''} />
         <Pressable
           onPress={async () => {
             await Image.clearDiskCache();
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
             Alert.alert('Thumbnail cache cleared');
           }}
         >
           <Row label="Clear thumbnail cache" />
         </Pressable>
         <Pressable onPress={logout}>
-          <Row label="Log out" danger />
+          <Row label="Log out" danger last />
         </Pressable>
       </View>
     </ScrollView>
@@ -85,9 +146,20 @@ function Stat({ n, label }: { n?: number; label: string }) {
   );
 }
 
-function Row({ label, value, danger }: { label: string; value?: string; danger?: boolean }) {
+function NavRow(props: { icon: IconName; label: string; value?: string; onPress: () => void; last?: boolean }) {
   return (
-    <View style={styles.row}>
+    <Pressable onPress={props.onPress} style={({ pressed }) => [styles.row, props.last && { borderBottomWidth: 0 }, pressed && { opacity: 0.7 }]}>
+      <Ionicons name={props.icon} size={20} color={colors.accent} />
+      <Text style={[styles.rowLabel, { flex: 1 }]}>{props.label}</Text>
+      {props.value && <Text style={styles.rowValue}>{props.value}</Text>}
+      <Ionicons name="chevron-forward" size={18} color={colors.textDim} />
+    </Pressable>
+  );
+}
+
+function Row({ label, value, danger, last }: { label: string; value?: string; danger?: boolean; last?: boolean }) {
+  return (
+    <View style={[styles.row, last && { borderBottomWidth: 0 }]}>
       <Text style={[styles.rowLabel, danger && { color: colors.danger }]}>{label}</Text>
       {value !== undefined && (
         <Text style={styles.rowValue} numberOfLines={1}>
@@ -118,8 +190,18 @@ const styles = StyleSheet.create({
   statsRow: { flexDirection: 'row', marginTop: space(3) },
   statN: { color: colors.text, fontSize: 20, fontWeight: '700' },
   statLabel: { color: colors.textDim, fontSize: 13 },
-  group: {
+  groupTitle: {
+    color: colors.textDim,
+    fontSize: 13,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    textTransform: 'uppercase',
     marginTop: space(6),
+    marginBottom: space(2),
+    marginHorizontal: space(5),
+  },
+  hint: { color: colors.textDim, fontSize: 12, marginTop: 2 },
+  group: {
     marginHorizontal: space(4),
     backgroundColor: colors.surface,
     borderRadius: radius.lg,

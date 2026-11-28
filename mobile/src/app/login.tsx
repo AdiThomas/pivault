@@ -32,7 +32,12 @@ export default function Login() {
       router.replace('/');
     } catch (e) {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-      setError(e instanceof Error ? e.message : 'Could not reach the server');
+      const msg = e instanceof Error ? e.message : '';
+      setError(
+        /network request failed/i.test(msg) || !msg
+          ? 'Could not reach the server. Check the address and that Tailscale is on.'
+          : msg,
+      );
     } finally {
       setBusy(false);
     }
@@ -86,7 +91,9 @@ export default function Login() {
         >
           {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>Connect</Text>}
         </Pressable>
-        <Text style={styles.hint}>Turn on Tailscale on this iPhone first.</Text>
+        <Text style={styles.hint}>
+          Turn on Tailscale on this iPhone first.{'\n'}For a dev server on your PC, use http://&lt;LAN-IP&gt;:8000.
+        </Text>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );

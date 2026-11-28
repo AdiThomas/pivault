@@ -38,3 +38,24 @@ export function mimeFromName(name: string): string {
   };
   return map[ext] ?? 'application/octet-stream';
 }
+
+export function timeAgo(iso: string | null | undefined): string {
+  if (!iso) return 'Never';
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return 'Unknown';
+  const s = Math.max(0, (Date.now() - t) / 1000);
+  if (s < 60) return 'Just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  const d = Math.floor(s / 86400);
+  return d === 1 ? 'Yesterday' : `${d} days ago`;
+}
+
+export function formatUptime(s: number): string {
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d) return `${d}d ${h}h`;
+  if (h) return `${h}h ${m}m`;
+  return `${m}m`;
+}

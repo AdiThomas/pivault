@@ -1,6 +1,5 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { useQueryClient, type InfiniteData } from '@tanstack/react-query';
-import * as FileSystem from 'expo-file-system/legacy';
+import { useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query';
 import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import * as MediaLibrary from 'expo-media-library/legacy';
@@ -11,19 +10,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, FlatList, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { api } from '../../lib/api';
+import { invalidateAssets, localCopy } from '../../lib/actions';
+import { api, errorMessage } from '../../lib/api';
 import { formatBytes } from '../../lib/format';
 import { colors, space } from '../../lib/theme';
 import type { Asset, AssetPage } from '../../lib/types';
+import { useViewerList } from '../../lib/viewer';
 
-/** Download the original to the cache folder and return its local URI. */
-async function downloadOriginal(a: Asset): Promise<string> {
-  const src = api.original(a);
-  const dest = `${FileSystem.cacheDirectory}${a.id}-${a.original_name.replace(/[^\w.-]/g, '_')}`;
-  const res = await FileSystem.downloadAsync(src.uri, dest, { headers: src.headers });
-  if (res.status !== 200) throw new Error(`Download failed (${res.status})`);
-  return res.uri;
-}
+const downloadOriginal = localCopy;
 
 function PhotoPage({ asset, width, height }: { asset: Asset; width: number; height: number }) {
   return (
@@ -66,10 +60,17 @@ export default function Viewer() {
   const qc = useQueryClient();
   const [busy, setBusy] = useState(false);
 
-  const assets = useMemo(() => {
+  const fromList = useViewerList((s) => s.assets);
+  const listed = useMemo(() => {
+    // Prefer the list the opening screen handed over (search, folder, On this day).
+    if (fromList.some((a) => a.id === id)) return fromList;
     const data = qc.getQueryData<InfiniteData<AssetPage>>(['timeline']);
     return data?.pages.flatMap((p) => p.items) ?? [];
-  }, [qc]);
+    // Snapshot once per opened id: later list changes must not shift the pager.
+  }, [id, qc]);
+  const inList = listed.some((a) => a.id === id);
+  const single = useQuery({ queryKey: ['asset', id], queryFn: () => api.asset(id), enabled: !inList && !!id });
+  const assets = useMemo(() => (inList ? listed : single.data ? [single.data] : []), [inList, listed, single.data]);
   const startIndex = Math.max(0, assets.findIndex((a) => a.id === id));
   const [index, setIndex] = useState(startIndex);
   const current = assets[index];
@@ -84,7 +85,7 @@ export default function Viewer() {
       await MediaLibrary.saveToLibraryAsync(await downloadOriginal(current));
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch (e) {
-      Alert.alert('Could not save', e instanceof Error ? e.message : String(e));
+      Alert.alert('Could not save', errorMessage(e));
     } finally {
       setBusy(false);
     }
@@ -96,7 +97,7 @@ export default function Viewer() {
     try {
       await Sharing.shareAsync(await downloadOriginal(current), { mimeType: current.mime });
     } catch (e) {
-      Alert.alert('Could not share', e instanceof Error ? e.message : String(e));
+      Alert.alert('Could not share', errorMessage(e));
     } finally {
       setBusy(false);
     }
@@ -110,10 +111,14 @@ export default function Viewer() {
         text: 'Delete',
         style: 'destructive',
         onPress: async () => {
-          await api.deleteAsset(current.id);
-          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-          await qc.invalidateQueries({ queryKey: ['timeline'] });
-          router.back();
+          try {
+            await api.deleteAsset(current.id);
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+            invalidateAssets(qc);
+            router.back();
+          } catch (e) {
+            Alert.alert('Could not delete', errorMessage(e));
+          }
         },
       },
     ]);
@@ -121,8 +126,15 @@ export default function Viewer() {
 
   if (!current) {
     return (
-      <View style={styles.screen}>
-        <Text style={{ color: colors.textDim, margin: 40 }}>Not found.</Text>
+      <View style={[styles.screen, { justifyContent: 'center', alignItems: 'center' }]}>
+        {single.isLoading ? (
+          <ActivityIndicator color="#fff" />
+        ) : (
+          <Text style={{ color: colors.textDim, margin: 40 }}>{single.isError ? errorMessage(single.error) : 'Not found.'}</Text>
+        )}
+        <Pressable onPress={() => router.back()} hitSlop={12} style={[styles.round, { position: 'absolute', top: insets.top + space(1), left: space(4) }]}>
+          <Ionicons name="chevron-down" size={22} color="#fff" />
+        </Pressable>
       </View>
     );
   }

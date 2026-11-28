@@ -8,7 +8,12 @@
     "userInterfaceStyle": "dark",
     "ios": {
       "supportsTablet": false,
-      "bundleIdentifier": "com.athoma33.pivault"
+      "bundleIdentifier": "com.athoma33.pivault",
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        }
+      }
     },
     "android": {
       "adaptiveIcon": {
@@ -37,6 +42,20 @@
           "photosPermission": "PiVault backs up your photos and videos to your own server.",
           "savePhotosPermission": "PiVault saves downloaded photos to your library.",
           "isAccessMediaLocationEnabled": true
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "PiVault lets you pick photos and videos to upload to your own server.",
+          "cameraPermission": false,
+          "microphonePermission": false
+        }
+      ],
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "PiVault uses Face ID to confirm rebooting or shutting down your Pi."
         }
       ]
     ],
