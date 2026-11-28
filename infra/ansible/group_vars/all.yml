@@ -55,9 +55,9 @@ pivault_app_gid: 1000
 # Your GitHub repository. A private repo needs a deploy key or token on the Pi (deploy/SETUP.md).
 pivault_repo_url: https://github.com/AdiThomas/pivault.git
 pivault_dir: /opt/pivault
-# Git tag/branch/commit to check out. Empty = `main` on the first run, afterwards leave the
+# Git tag/branch/commit to check out (pivault-v2 until it is merged into main). Empty = `main`; the
 # checkout alone (the GitHub deploy job moves it). Pin with: -e pivault_version=v1.2.0
-pivault_version: ""
+pivault_version: "pivault-v2"
 # Image for api + worker. Empty = keep PIVAULT_IMAGE already in deploy/.env (the release deploy
 # job writes it); if there is none either, the image is built on the Pi from ../backend.
 pivault_image: ""

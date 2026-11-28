@@ -61,7 +61,7 @@ simplest; option B is the reproducible one.
 
 ```bash
 sudo apt-get install -y git
-sudo git clone https://github.com/AdiThomas/pivault.git /opt/pivault
+sudo git clone -b pivault-v2 https://github.com/AdiThomas/pivault.git /opt/pivault
 sudo /opt/pivault/scripts/pi-bootstrap.sh
 ```
 
@@ -69,7 +69,7 @@ Private repository? Create a fine-grained token on GitHub (Settings → Develope
 Fine-grained tokens, this repo only, *Contents: Read-only*), then:
 
 ```bash
-sudo git clone https://x-access-token:<TOKEN>@github.com/AdiThomas/pivault.git /opt/pivault
+sudo git clone -b pivault-v2 https://x-access-token:<TOKEN>@github.com/AdiThomas/pivault.git /opt/pivault
 # Take the token out of .git/config right away (that file is readable by every local user):
 sudo git -C /opt/pivault remote set-url origin https://github.com/AdiThomas/pivault.git
 sudo /opt/pivault/scripts/pi-bootstrap.sh
@@ -132,7 +132,7 @@ pipx install --include-deps ansible && pipx ensurepath && exec bash
 # Reuse the Windows SSH key (replace <you> with your Windows user name)
 mkdir -p ~/.ssh && cp /mnt/c/Users/<you>/.ssh/id_ed25519* ~/.ssh/ && chmod 600 ~/.ssh/id_ed25519
 # Clone inside the WSL home, NOT under /mnt/c (Ansible ignores ansible.cfg in world-writable folders)
-git clone https://github.com/AdiThomas/pivault.git ~/pivault
+git clone -b pivault-v2 https://github.com/AdiThomas/pivault.git ~/pivault
 cd ~/pivault/infra/ansible
 ansible-galaxy collection install -r requirements.yml
 cp inventory.example.ini inventory.ini
@@ -228,7 +228,7 @@ No Mac and no Apple Developer account needed for this.
    (`winget install OpenJS.NodeJS.LTS Git.Git`), open a new PowerShell:
 
    ```powershell
-   git clone https://github.com/AdiThomas/pivault.git
+   git clone -b pivault-v2 https://github.com/AdiThomas/pivault.git
    cd pivault\mobile
    npm ci
    npx expo start            # phone and PC on the same Wi-Fi
