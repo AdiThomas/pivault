@@ -15,8 +15,10 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import uvicorn
+from starlette.types import ASGIApp
 
 from .app import create_app
 from .config import Config, ConfigError, load_config
@@ -74,7 +76,13 @@ def bind_unix_socket(path: Path, gid: int | None) -> socket.socket:
     """
     if not hasattr(socket, "AF_UNIX"):
         raise ConfigError("Unix sockets are not available on this platform; use fake mode + --port")
-    path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    # The directory must stay traversable for the socket's group (the API container joins it by
+    # number and has the directory bind-mounted). Access control is the socket's own 0660 mode.
+    old_umask = os.umask(0o022)
+    try:
+        path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    finally:
+        os.umask(old_umask)
     try:
         if stat.S_ISSOCK(path.lstat().st_mode):
             path.unlink()  # stale socket from a previous run
@@ -97,27 +105,41 @@ def bind_unix_socket(path: Path, gid: int | None) -> socket.socket:
     return sock
 
 
+def uvicorn_config(
+    app: ASGIApp, *, port: int | None = None, log_level: str = "info"
+) -> uvicorn.Config:
+    """The one uvicorn configuration used for every way of serving the app (tests use it too).
+
+    No `Server:` header, short keep-alive, bounded concurrency, no proxy-header trust.
+    `port` binds 127.0.0.1 and is only ever passed in fake mode.
+    """
+    extra: dict[str, Any] = {} if port is None else {"host": FAKE_TCP_HOST, "port": port}
+    return uvicorn.Config(
+        app,
+        log_level=log_level,
+        server_header=False,
+        date_header=True,
+        proxy_headers=False,
+        timeout_keep_alive=5,
+        limit_concurrency=32,
+        **extra,
+    )
+
+
 def serve(config: Config, listen: Listen) -> None:
     app = create_app(config)
-    common = {
-        "log_level": "info",
-        "server_header": False,
-        "timeout_keep_alive": 5,
-        "limit_concurrency": 32,
-    }
     if listen.port is not None:
         if not config.fake:  # belt and braces: resolve() already refused this
             raise ConfigError("TCP is only available in fake mode")
         log.warning("FAKE MODE: listening on http://%s:%d", FAKE_TCP_HOST, listen.port)
-        server = uvicorn.Server(uvicorn.Config(app, host=FAKE_TCP_HOST, port=listen.port, **common))
-        server.run()
+        uvicorn.Server(uvicorn_config(app, port=listen.port)).run()
         return
     if listen.socket_path is None:
         raise ConfigError("no socket path")
     sock = bind_unix_socket(listen.socket_path, config.socket_gid)
     log.info("listening on unix:%s%s", listen.socket_path, " (FAKE MODE)" if config.fake else "")
     try:
-        uvicorn.Server(uvicorn.Config(app, **common)).run(sockets=[sock])
+        uvicorn.Server(uvicorn_config(app)).run(sockets=[sock])
     finally:
         sock.close()
         listen.socket_path.unlink(missing_ok=True)
@@ -129,6 +151,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         config, listen = resolve(parse_args(argv), os.environ)
         if not config.fake and hasattr(os, "geteuid") and os.geteuid() != 0:
             log.warning("not running as root: most actions will fail")
+        if listen.socket_path is not None and config.socket_gid is None:
+            log.warning(
+                "PIVAULT_AGENT_SOCKET_GID is not set: the socket is root-only and the API "
+                "container will not be able to connect"
+            )
         serve(config, listen)
     except ConfigError as exc:
         print(f"pivault-agent: {exc}", file=sys.stderr)

@@ -16,7 +16,15 @@ import uvicorn
 from conftest import RecordingRunner
 
 from pivault_agent import __main__ as main_module
-from pivault_agent.__main__ import Listen, bind_unix_socket, main, parse_args, resolve, serve
+from pivault_agent.__main__ import (
+    Listen,
+    bind_unix_socket,
+    main,
+    parse_args,
+    resolve,
+    serve,
+    uvicorn_config,
+)
 from pivault_agent.app import create_app
 from pivault_agent.config import Config, ConfigError
 
@@ -121,7 +129,7 @@ def test_refuses_to_replace_a_non_socket(tmp_path: Path) -> None:
 def test_real_server_over_unix_socket(cfg: Config, rec: RecordingRunner) -> None:
     """Start the real uvicorn server on a temp Unix socket and talk to it with httpx."""
     sock = bind_unix_socket(cfg.socket_path, os.getgid())
-    server = uvicorn.Server(uvicorn.Config(create_app(cfg, rec), log_level="warning"))
+    server = uvicorn.Server(uvicorn_config(create_app(cfg, rec), log_level="warning"))
     thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
     try:
@@ -142,7 +150,7 @@ def test_real_server_over_unix_socket(cfg: Config, rec: RecordingRunner) -> None
             status = client.get("/status")
             assert status.status_code == 200
             assert status.json()["job"] == {"running": None, "started_at": None}
-            assert "server" not in status.headers or "uvicorn" not in status.headers["server"]
+            assert "server" not in status.headers
 
             ok = client.post("/actions/restart_container", json={"target": "pivault-redis-1"})
             assert ok.json() == {"accepted": True, "detail": "restarted pivault-redis-1"}
@@ -160,3 +168,44 @@ def test_real_server_over_unix_socket(cfg: Config, rec: RecordingRunner) -> None
         thread.join(10)
         sock.close()
     assert not thread.is_alive()
+
+
+@needs_unix
+def test_socket_directory_is_traversable_for_the_group(tmp_path: Path) -> None:
+    """The API container (non-root, socket group only) must be able to reach the socket."""
+    path = tmp_path / "fresh" / "agent.sock"
+    old_umask = os.umask(0o077)  # systemd's default umask for services is 0022; be stricter
+    try:
+        sock = bind_unix_socket(path, None)
+    finally:
+        os.umask(old_umask)
+    try:
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o755
+    finally:
+        sock.close()
+
+
+def test_uvicorn_config_is_hardened_and_tcp_is_loopback_only(cfg: Config) -> None:
+    app = create_app(cfg, RecordingRunner())
+    unix = uvicorn_config(app)
+    assert unix.server_header is False
+    assert unix.proxy_headers is False
+    assert unix.limit_concurrency == 32
+    tcp = uvicorn_config(app, port=8099)
+    assert (tcp.host, tcp.port) == ("127.0.0.1", 8099)
+
+
+def test_serve_uses_the_shared_uvicorn_config(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[uvicorn.Config] = []
+
+    class StubServer:
+        def __init__(self, config: uvicorn.Config) -> None:
+            seen.append(config)
+
+        def run(self, sockets: list[socket.socket] | None = None) -> None:
+            assert sockets is not None and len(sockets) == 1
+
+    monkeypatch.setattr(main_module.uvicorn, "Server", StubServer)
+    serve(cfg, Listen(socket_path=cfg.socket_path))
+    assert len(seen) == 1 and seen[0].server_header is False
+    assert not cfg.socket_path.exists()  # removed again on exit

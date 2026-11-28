@@ -1,0 +1,66 @@
+# PiVault host agent: fixed allowlist of actions on a Unix socket for the API container.
+# Install: see pi-agent/README.md ("Install on the Pi"). Local overrides go in a drop-in
+# (systemctl edit pivault-agent) or in /etc/pivault/agent.env / /etc/pivault/agent.toml.
+[Unit]
+Description=PiVault host agent (allowlisted control API on a Unix socket)
+Documentation=file:///opt/pivault/pi-agent/README.md
+After=local-fs.target
+# The socket directory is bind-mounted into the API container: create it before Docker starts
+# containers so Docker does not have to auto-create it. Ordering only; Docker does not need us.
+Before=docker.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# gid of the host group `pivault` (Ansible: pivault_agent_gid, compose: PIVAULT_AGENT_GID).
+Environment=PIVAULT_AGENT_SOCKET_GID=1500
+EnvironmentFile=-/etc/pivault/agent.env
+# -I: isolated mode (no cwd / user site-packages / PYTHON* env on sys.path).
+ExecStart=/opt/pivault/pi-agent/.venv/bin/python -I -m pivault_agent
+Restart=on-failure
+RestartSec=3
+# A running backup/sync is a child of this service and is stopped with it.
+TimeoutStopSec=45
+
+# /run/pivault-agent (root, 0755): only the socket inside is protected (root:pivault 0660).
+# Preserve it across restarts: the API container bind-mounts this directory, and a directory
+# that is deleted and re-created would leave the container holding the old, empty one.
+RuntimeDirectory=pivault-agent
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0022
+
+# ---- hardening ---------------------------------------------------------------------------------
+# Deliberately moderate. The agent must keep working as real root because it (and backup.sh /
+# snapraid, which run as its children and inherit this sandbox) needs:
+#   docker CLI      -> /var/run/docker.sock (AF_UNIX)
+#   systemctl reboot/poweroff -> D-Bus to PID 1 (AF_UNIX)
+#   smartctl        -> raw ioctls on /dev/sd* and /dev/nvme* (CAP_SYS_RAWIO, CAP_SYS_ADMIN)
+#   tailscale status -> /var/run/tailscale/tailscaled.sock (AF_UNIX)
+#   journalctl      -> /var/log/journal, /run/log/journal
+#   backup.sh       -> writes /mnt/*, /var/lib/pivault, /var/log, /var/cache, /var/snapraid,
+#                      /run/lock; restic to the network (AF_INET/AF_INET6)
+# So NOT used: PrivateDevices, DevicePolicy/DeviceAllow, ProtectClock (implies a DeviceAllow
+# list, which would hide /dev/sd*), ProtectSystem=strict, ProtectHome, PrivateUsers,
+# CapabilityBoundingSet, SystemCallFilter, MemoryDenyWriteExecute.
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

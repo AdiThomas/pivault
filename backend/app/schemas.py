@@ -161,3 +161,120 @@ class StatsOut(BaseModel):
     bytes_used: int
     disk_total_bytes: int
     disk_free_bytes: int
+
+
+# ---------- Pi control (shapes mirror pi-agent/pivault_agent) ----------
+
+
+class _AgentModel(BaseModel):
+    # Extra fields from a newer agent pass straight through instead of being dropped.
+    model_config = ConfigDict(extra="allow")
+
+
+class PiThrottled(_AgentModel):
+    under_voltage: bool
+    throttled: bool
+    raw: str
+
+
+class PiDisk(_AgentModel):
+    mount: str
+    device: str
+    fstype: str
+    total_bytes: int
+    used_bytes: int
+
+
+class PiSmart(_AgentModel):
+    device: str
+    model: str | None = None
+    health: str
+    temp_c: int | None = None
+    power_on_hours: int | None = None
+    percent_used: int | None = None
+
+
+class PiSnapraid(_AgentModel):
+    last_sync_at: str | None = None
+    last_status: str | None = None
+
+
+class PiBackup(_AgentModel):
+    last_run_at: str | None = None
+    last_status: str | None = None
+
+
+class PiTailscale(_AgentModel):
+    online: bool
+    hostname: str | None = None
+    ip: str | None = None
+
+
+class PiJob(_AgentModel):
+    running: str | None = None
+    started_at: str | None = None
+
+
+class PiStatus(_AgentModel):
+    cpu_percent: float
+    load_avg: list[float]
+    mem_total_bytes: int
+    mem_used_bytes: int
+    temp_c: float | None = None
+    uptime_s: int
+    throttled: PiThrottled | None = None
+    disks: list[PiDisk]
+    smart: list[PiSmart]
+    snapraid: PiSnapraid
+    backup: PiBackup
+    tailscale: PiTailscale
+    job: PiJob
+
+
+class PiContainer(_AgentModel):
+    name: str
+    state: str
+    status: str
+    image: str
+
+
+class PiLogs(BaseModel):
+    name: str
+    lines: list[str]
+
+
+class PiConfirmIn(BaseModel):
+    password: str = Field(min_length=1, max_length=1024)
+
+
+class PiConfirmOut(BaseModel):
+    confirm_token: str
+    expires_in: int
+
+
+class PiActionIn(BaseModel):
+    target: str | None = Field(default=None, max_length=64)
+    confirm_token: str | None = Field(default=None, max_length=4096)
+
+
+class PiActionOut(BaseModel):
+    accepted: bool
+    detail: str
+    audit_id: uuid.UUID
+
+
+class AuditOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: uuid.UUID
+    user_id: uuid.UUID | None
+    action: str
+    target: str | None
+    outcome: str
+    detail: str | None
+    ip: str | None
+    created_at: datetime
+
+
+class AuditPage(BaseModel):
+    items: list[AuditOut]
+    next_cursor: str | None

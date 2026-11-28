@@ -352,7 +352,8 @@ async def thumbnail(
     db: DB,
     size: Annotated[str, Query(pattern="^(thumb|preview)$")] = "thumb",
 ) -> FileResponse:
-    asset = await _owned_asset(db, user.id, asset_id)
+    # Trashed assets keep their thumbnails so the trash screen can show what it holds.
+    asset = await _owned_asset(db, user.id, asset_id, include_trashed=True)
     path = storage.abs_path(storage.thumb_rel(asset.id, size))
     if asset.status is not AssetStatus.ready or not path.exists():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Thumbnail not ready")

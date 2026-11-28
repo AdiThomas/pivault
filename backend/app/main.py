@@ -5,11 +5,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from sqlalchemy import select
 
-from app import metrics
+from app import audit, metrics  # noqa: F401  (audit registers the audit_log table)
 from app.config import get_settings
 from app.db import Base, SessionLocal, engine
 from app.models import User
-from app.routers import assets, auth, folders, system, uploads
+from app.routers import assets, auth, folders, pi, system, uploads
 from app.security import hash_password
 
 log = logging.getLogger("pivault")
@@ -62,6 +62,8 @@ app.include_router(assets.trash_router)
 app.include_router(assets.search_router)
 app.include_router(folders.router)
 app.include_router(uploads.router)
+app.include_router(pi.router)
+app.include_router(pi.audit_router)
 app.include_router(metrics.router)
 app.add_middleware(uploads.TusHeaderMiddleware)
 app.add_middleware(metrics.MetricsMiddleware)  # added last = outermost: times everything

@@ -209,7 +209,7 @@ async def create_upload(request: Request, user: CurrentUser, db: DB) -> Response
     _check_version(request)
     length = _int_header(request, "Upload-Length")
     if length > get_settings().max_upload_bytes:
-        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "File too large")
+        raise HTTPException(413, "File too large")
     meta = _parse_metadata(request.headers.get("Upload-Metadata"))
     if (device_id := _meta_uuid(meta, "device_id")) is not None:
         await owned_device(db, user.id, device_id)
@@ -283,9 +283,7 @@ async def append_upload(
         upload.updated_at = utcnow()
         await db.commit()
         if outcome == "overflow":
-            raise HTTPException(
-                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Body exceeds the declared Upload-Length"
-            )
+            raise HTTPException(413, "Body exceeds the declared Upload-Length")
         if outcome == "disconnected":
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Client disconnected")
 

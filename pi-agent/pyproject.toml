@@ -7,10 +7,13 @@ name = "pivault-agent"
 version = "0.1.0"
 description = "Host-side control agent for PiVault: fixed allowlist of actions over a Unix socket."
 requires-python = ">=3.11"
+# Plain pip on Raspberry Pi OS Bookworm (Python 3.11, aarch64): all of these ship wheels.
+# No uvicorn[standard]: the agent serves a handful of local requests, h11 + asyncio is enough.
 dependencies = [
-    "fastapi>=0.110",
-    "uvicorn>=0.29",
-    "psutil>=5.9",
+    "fastapi>=0.110,<1",
+    "pydantic>=2.5,<3",
+    "uvicorn>=0.29,<1",
+    "psutil>=6.0,<8",
 ]
 
 [project.optional-dependencies]

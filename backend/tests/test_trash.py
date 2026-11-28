@@ -163,3 +163,14 @@ def test_worker_schedules_the_cleanup_jobs() -> None:
     assert names == {"cron:purge_trash_job", "cron:purge_uploads_job"}
     daily = next(j for j in WorkerSettings.cron_jobs if j.name == "cron:purge_trash_job")
     assert daily.hour is not None and daily.minute is not None  # once a day
+
+
+def test_trashed_photo_keeps_its_thumbnail(
+    client: TestClient, user: Headers, other: Headers
+) -> None:
+    photo = put_photo(client, user)
+    client.delete(f"/api/assets/{photo['id']}", headers=user)
+    thumb = f"/api/assets/{photo['id']}/thumbnail"
+    assert client.get(thumb, headers=user).status_code == 200  # the trash grid needs it
+    assert client.get(thumb, headers=other).status_code == 404
+    assert client.get(f"/api/assets/{photo['id']}/original", headers=user).status_code == 404

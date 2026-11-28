@@ -31,6 +31,12 @@ class Settings(BaseSettings):
     trash_retention_days: int = 30
     upload_idle_hours: int = 24
 
+    # Host control agent (pi-agent/), reached over a Unix socket mounted into the container.
+    agent_socket: str = "/run/pivault-agent/agent.sock"
+    # Use canned in-process data instead of the socket (tests and PC development).
+    agent_fake: bool = False
+    agent_timeout_seconds: float = 10.0
+
 
 @lru_cache
 def get_settings() -> Settings:

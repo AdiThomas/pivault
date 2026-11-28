@@ -18,6 +18,7 @@ dependencies = [
   "arq>=0.26",
   "alembic>=1.13",
   "prometheus-client>=0.20",
+  "httpx>=0.27",
 ]
 
 [project.optional-dependencies]
@@ -33,6 +34,12 @@ include = ["app*"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.coverage.run]
+# SQLAlchemy's async layer runs DB calls in greenlets; without this, lines after an `await
+# db...` look uncovered.
+concurrency = ["greenlet", "thread"]
+source = ["app"]
 
 [tool.ruff]
 line-length = 100

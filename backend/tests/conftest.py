@@ -25,6 +25,7 @@ os.environ.update(
     PIVAULT_JWT_SECRET="test-secret-that-is-at-least-32-bytes-long",
     PIVAULT_ADMIN_EMAIL="ad@example.com",
     PIVAULT_ADMIN_PASSWORD="correct horse battery staple",
+    PIVAULT_AGENT_FAKE="true",
 )
 
 import pytest  # noqa: E402

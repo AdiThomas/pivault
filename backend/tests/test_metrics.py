@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 import os
 import re
@@ -106,13 +107,22 @@ def test_processing_failure_is_counted(client: TestClient, user: Headers) -> Non
 def test_app_can_be_rebuilt_without_metric_reregistration_errors() -> None:
     import app.main as main
     import app.metrics as metrics
+    from app.db import engine
+
+    # The second TestClient runs on its own event loop. asyncpg connections are bound to the
+    # loop that opened them, so hand each client a fresh pool (close=False leaves the other
+    # loop's connections alone instead of trying to close them from the wrong loop).
+    def fresh_pool() -> None:
+        asyncio.run(engine.dispose(close=False))
 
     original = main.app
     try:
         importlib.reload(metrics)  # would raise "Duplicated timeseries" on a shared registry
         rebuilt = importlib.reload(main).app
         assert rebuilt is not original
+        fresh_pool()
         with TestClient(rebuilt) as second:
             assert second.get("/metrics").status_code == 200
     finally:
+        fresh_pool()
         main.app = original

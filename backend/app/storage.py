@@ -7,7 +7,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fastapi import HTTPException, UploadFile, status
+from fastapi import HTTPException, UploadFile
 
 from app.config import get_settings
 
@@ -44,7 +44,7 @@ async def save_upload_to_temp(upload: UploadFile) -> tuple[Path, str, int]:
             while chunk := await upload.read(CHUNK):
                 size += len(chunk)
                 if size > limit:
-                    raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "File too large")
+                    raise HTTPException(413, "File too large")
                 digest.update(chunk)
                 out.write(chunk)
     except BaseException:
