@@ -7,11 +7,13 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fastapi import HTTPException, UploadFile
+from fastapi import HTTPException, UploadFile, status
 
 from app.config import get_settings
 
 CHUNK = 1024 * 1024  # 1 MiB
+# While streaming a body, re-check free space after roughly this many bytes (statvfs is cheap).
+SPACE_CHECK_EVERY = 16 * CHUNK
 
 
 def root() -> Path:
@@ -38,6 +40,7 @@ async def save_upload_to_temp(upload: UploadFile) -> tuple[Path, str, int]:
     tmp_path = tmp_dir / f"{uuid.uuid4()}.part"
     digest = hashlib.sha256()
     size = 0
+    since_check = 0
     limit = get_settings().max_upload_bytes
     try:
         with tmp_path.open("wb") as out:
@@ -45,6 +48,10 @@ async def save_upload_to_temp(upload: UploadFile) -> tuple[Path, str, int]:
                 size += len(chunk)
                 if size > limit:
                     raise HTTPException(413, "File too large")
+                since_check += len(chunk)
+                if since_check >= SPACE_CHECK_EVERY:
+                    ensure_space(len(chunk))
+                    since_check = 0
                 digest.update(chunk)
                 out.write(chunk)
     except BaseException:
@@ -89,6 +96,29 @@ def delete_asset_files(asset_id: uuid.UUID, storage_path: str) -> None:
 
 
 def disk_usage() -> tuple[int, int]:
+    """(total, free) bytes of the filesystem holding storage_root. Tests monkeypatch this."""
     root().mkdir(parents=True, exist_ok=True)
     usage = shutil.disk_usage(root())
     return usage.total, usage.free
+
+
+def low_space() -> bool:
+    """True when storage_root already has less than PIVAULT_MIN_FREE_BYTES free."""
+    return disk_usage()[1] < get_settings().min_free_bytes
+
+
+def ensure_space(incoming: int) -> None:
+    """Raise HTTP 507 if writing `incoming` more bytes would leave less than the reserve free.
+
+    Uploads stop well before the disk is full: on the SD card the OS and Postgres share the
+    filesystem, and a full disk takes the database down with it.
+    """
+    reserve = get_settings().min_free_bytes
+    free = disk_usage()[1]
+    if free - max(incoming, 0) < reserve:
+        raise HTTPException(
+            status.HTTP_507_INSUFFICIENT_STORAGE,
+            f"Not enough free space on the server: {free // 1024**2} MiB free, this upload "
+            f"needs {max(incoming, 0) // 1024**2} MiB and {reserve // 1024**2} MiB is kept "
+            "in reserve. Free up space (empty the trash) or add storage.",
+        )

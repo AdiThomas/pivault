@@ -161,6 +161,10 @@ class StatsOut(BaseModel):
     bytes_used: int
     disk_total_bytes: int
     disk_free_bytes: int
+    # Uploads get 507 once they would leave less than this free (PIVAULT_MIN_FREE_BYTES).
+    min_free_bytes: int
+    # True when free space is already below min_free_bytes: uploads are being refused.
+    low_space: bool
 
 
 # ---------- Pi control (shapes mirror pi-agent/pivault_agent) ----------

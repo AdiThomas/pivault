@@ -47,6 +47,32 @@ async def owned_folder(db: AsyncSession, user_id: uuid.UUID, folder_id: uuid.UUI
     return folder
 
 
+async def _adopt_device_ids(
+    db: AsyncSession, asset: Asset, device_id: uuid.UUID | None, device_asset_id: str | None
+) -> None:
+    """Record the phone's ids on a deduplicated asset that has none yet.
+
+    After a reinstall (or for photos first uploaded from the web or Files) the server holds
+    the bytes but not the phone's local id, so /assets/check would keep asking for them. If
+    that (device, local id) pair already names another asset, leave everything as it is.
+    """
+    if asset.device_id is not None or device_id is None or not device_asset_id:
+        return
+    taken = await db.scalar(
+        select(Asset.id).where(
+            Asset.device_id == device_id, Asset.device_asset_id == device_asset_id
+        )
+    )
+    if taken is not None:
+        return
+    asset.device_id, asset.device_asset_id = device_id, device_asset_id
+    try:
+        await db.commit()
+    except IntegrityError:  # a parallel request claimed the pair first
+        await db.rollback()
+        await db.refresh(asset)
+
+
 async def ingest_file(
     db: AsyncSession,
     arq_pool: Any,
@@ -79,6 +105,7 @@ async def ingest_file(
         if existing.deleted_at is not None:  # re-uploading something in the trash restores it
             existing.deleted_at = None
             await db.commit()
+        await _adopt_device_ids(db, existing, device_id, device_asset_id)
         metrics.DEDUP_HITS.inc()
         return existing, True
 

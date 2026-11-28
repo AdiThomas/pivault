@@ -15,17 +15,28 @@ x-logging: &logging
     max-size: "10m"
     max-file: "3"
 
+# Each container gets only the variables it uses: no env_file, so deploy/.env (database,
+# JWT and admin secrets, Grafana password) is never copied wholesale into a container.
+# Settings left out of .env arrive empty and the backend falls back to its defaults
+# (app/config.py, env_ignore_empty). Add a PIVAULT_* line here before setting it in .env.
 x-backend-env: &backend-env
   # Built from POSTGRES_PASSWORD so there is exactly one password to set.
   PIVAULT_DATABASE_URL: postgresql+asyncpg://pivault:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/pivault
+  PIVAULT_REDIS_URL: ${PIVAULT_REDIS_URL:-}
+  # STORAGE_PATH (host) is always mounted here.
+  PIVAULT_STORAGE_ROOT: /data
+  PIVAULT_AUTO_CREATE_TABLES: ${PIVAULT_AUTO_CREATE_TABLES:-}
+  PIVAULT_PROCESS_INLINE: ${PIVAULT_PROCESS_INLINE:-}
+  PIVAULT_MAX_UPLOAD_BYTES: ${PIVAULT_MAX_UPLOAD_BYTES:-}
+  # Uploads get HTTP 507 when they would leave less than this free (default 10 GiB).
+  PIVAULT_MIN_FREE_BYTES: ${PIVAULT_MIN_FREE_BYTES:-}
+  PIVAULT_TRASH_RETENTION_DAYS: ${PIVAULT_TRASH_RETENTION_DAYS:-}
+  PIVAULT_UPLOAD_IDLE_HOURS: ${PIVAULT_UPLOAD_IDLE_HOURS:-}
+  PIVAULT_UPLOAD_TOMBSTONE_HOURS: ${PIVAULT_UPLOAD_TOMBSTONE_HOURS:-}
 
 x-backend: &backend
   build: ../backend
   image: ${PIVAULT_IMAGE:-pivault-api:local}
-  # PIVAULT_ENV_FILE only exists so CI can validate this file without a real .env.
-  env_file: ${PIVAULT_ENV_FILE:-.env}
-  # Required in .env: no default, so a missing setting can never put data in the wrong place.
-  # sdcard mode: /srv/pivault/storage   pool mode: /mnt/storage (mergerfs)
   restart: unless-stopped
   depends_on:
     postgres: { condition: service_healthy }
@@ -39,7 +50,16 @@ services:
       <<: *backend-env
       # The API container applies database migrations before it starts serving.
       PIVAULT_RUN_MIGRATIONS: "true"
+      # Secrets only the API needs (the worker never signs tokens or creates users).
+      PIVAULT_JWT_SECRET: ${PIVAULT_JWT_SECRET:?set PIVAULT_JWT_SECRET in .env}
+      PIVAULT_ADMIN_EMAIL: ${PIVAULT_ADMIN_EMAIL:-}
+      PIVAULT_ADMIN_PASSWORD: ${PIVAULT_ADMIN_PASSWORD:-}
+      PIVAULT_ACCESS_TOKEN_MINUTES: ${PIVAULT_ACCESS_TOKEN_MINUTES:-}
+      PIVAULT_REFRESH_TOKEN_DAYS: ${PIVAULT_REFRESH_TOKEN_DAYS:-}
+      PIVAULT_COOKIE_SECURE: ${PIVAULT_COOKIE_SECURE:-}
       PIVAULT_AGENT_SOCKET: /run/pivault-agent/agent.sock
+      PIVAULT_AGENT_FAKE: ${PIVAULT_AGENT_FAKE:-}
+      PIVAULT_AGENT_TIMEOUT_SECONDS: ${PIVAULT_AGENT_TIMEOUT_SECONDS:-}
     volumes:
       - ${STORAGE_PATH:?set STORAGE_PATH in .env}:/data
       # Unix socket of the host pi-agent (root:pivault 0660). Only the API gets it.
@@ -111,10 +131,12 @@ services:
     image: caddy:2
     restart: unless-stopped
     ports:
-      # Docker publishes ports past ufw. Set PIVAULT_BIND_ADDR to the Pi's Tailscale IP to keep
-      # 443 off the LAN (see .env.example for the trade-off).
+      # Docker publishes ports past ufw, so the address matters: pi-bootstrap.sh sets
+      # PIVAULT_BIND_ADDR to the Pi's Tailscale IPv4 to keep 443 off the LAN (.env.example).
       - "${PIVAULT_BIND_ADDR:-0.0.0.0}:443:443"
-    env_file: ${PIVAULT_ENV_FILE:-.env}
+    # The network-facing container gets the one variable the Caddyfile reads, nothing else.
+    environment:
+      PIVAULT_HOST: ${PIVAULT_HOST:?set PIVAULT_HOST in .env (the Pi's Tailscale name)}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       # The web app is not built yet. When web/dist exists, add it back here:
@@ -123,8 +145,10 @@ services:
       # fail on some setups) and add a file_server block to the Caddyfile.
       - caddy_data:/data
       - caddy_config:/config
-      # Lets Caddy fetch the HTTPS certificate for your *.ts.net name from Tailscale.
-      - /var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock
+      # Lets Caddy fetch the HTTPS certificate for your *.ts.net name from Tailscale. The
+      # directory, not the socket file: tailscaled re-creates the socket when it restarts, and a
+      # file bind mount would keep pointing at the old, dead one.
+      - /var/run/tailscale:/var/run/tailscale
     depends_on:
       api: { condition: service_healthy }
     mem_limit: 256m

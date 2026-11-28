@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import media, storage
@@ -70,7 +70,11 @@ async def purge_assets(db: AsyncSession, assets: list[Asset]) -> None:
     if not assets:
         return
     targets = [(a.id, a.storage_path) for a in assets]
-    await db.execute(delete(Asset).where(Asset.id.in_([asset_id for asset_id, _ in targets])))
+    ids = [asset_id for asset_id, _ in targets]
+    # Finished-upload tombstones point at these assets. Postgres cascades the foreign key, but
+    # SQLite (tests, dev) does not enforce it, so remove them explicitly.
+    await db.execute(delete(Upload).where(Upload.asset_id.in_(ids)))
+    await db.execute(delete(Asset).where(Asset.id.in_(ids)))
     await db.commit()
     for asset_id, storage_path in targets:
         try:
@@ -102,10 +106,23 @@ async def purge_expired_trash(now: datetime | None = None, batch: int = 200) -> 
 
 
 async def purge_stale_uploads(now: datetime | None = None) -> int:
-    """Drop resumable uploads nobody has touched for a day, rows and partial files."""
-    cutoff = (now or utcnow()) - timedelta(hours=get_settings().upload_idle_hours)
+    """Drop resumable uploads nobody has touched for a day (rows and partial files), and the
+    tombstones of finished uploads once they are older than upload_tombstone_hours."""
+    s = get_settings()
+    now = now or utcnow()
+    idle_cutoff = now - timedelta(hours=s.upload_idle_hours)
+    tombstone_cutoff = now - timedelta(hours=s.upload_tombstone_hours)
     async with SessionLocal() as db:
-        ids = list(await db.scalars(select(Upload.id).where(Upload.updated_at < cutoff)))
+        ids = list(
+            await db.scalars(
+                select(Upload.id).where(
+                    or_(
+                        and_(Upload.asset_id.is_(None), Upload.updated_at < idle_cutoff),
+                        and_(Upload.asset_id.is_not(None), Upload.updated_at < tombstone_cutoff),
+                    )
+                )
+            )
+        )
         if ids:
             await db.execute(delete(Upload).where(Upload.id.in_(ids)))
             await db.commit()

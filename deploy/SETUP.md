@@ -6,6 +6,12 @@ also works), your Windows PC, your iPhone, and a Tailscale account.
 Today everything (photos, database) lives on the microSD card. When the SSDs arrive you move
 it with one script, see [When the drives arrive](#when-the-drives-arrive).
 
+> [!WARNING]
+> **Until you configure restic (offsite or an external drive), your photos exist only on this
+> SD card. Keep iCloud on.** SD cards fail without warning, and there is no parity until the
+> SSDs arrive. The nightly backup only dumps the database until `RESTIC_REPOS` is set in
+> `/etc/pivault/backup.env`.
+
 Commands in `PowerShell` blocks run on Windows. `bash` blocks run on the Pi (over SSH) unless
 the block says WSL.
 
@@ -21,8 +27,10 @@ Get-Content $env:USERPROFILE\.ssh\id_ed25519.pub   # copy this line, you paste i
 ## 2. Flash the SD card with Raspberry Pi Imager
 
 1. Install Raspberry Pi Imager: <https://www.raspberrypi.com/software/> (or `winget install RaspberryPiFoundation.RaspberryPiImager`).
-2. **Device:** Raspberry Pi 5. **OS:** Raspberry Pi OS (other) → **Raspberry Pi OS Lite (64-bit)**.
-   **Storage:** the microSD card.
+2. **Device:** Raspberry Pi 5. **OS:** Raspberry Pi OS (other) → **Raspberry Pi OS Lite (64-bit)**
+   (the current release, Debian 13 "Trixie"; pick this one). The older Bookworm release is listed
+   under Raspberry Pi OS (other) → *Legacy* and also works, but there is no reason to choose it.
+   Do not pick the desktop version or a 32-bit one. **Storage:** the microSD card.
 3. When asked "Use OS customisation?" choose **Edit settings**:
    - General: hostname **`pivault`**, username (e.g. `ad`) and a password, time zone
      `America/Toronto`, keyboard `us`. Wi-Fi: optional (Ethernet is faster and more reliable).
@@ -58,15 +66,39 @@ sudo /opt/pivault/scripts/pi-bootstrap.sh
 ```
 
 Private repository? Create a fine-grained token on GitHub (Settings → Developer settings →
-Fine-grained tokens, this repo only, *Contents: Read-only*) and clone with
-`sudo git clone https://x-access-token:<TOKEN>@github.com/AdiThomas/pivault.git /opt/pivault`.
-The token is then stored in `/opt/pivault/.git/config`.
+Fine-grained tokens, this repo only, *Contents: Read-only*), then:
 
-The script installs Docker, Tailscale, smartmontools and git, creates the `pivault` group
+```bash
+sudo git clone https://x-access-token:<TOKEN>@github.com/AdiThomas/pivault.git /opt/pivault
+# Take the token out of .git/config right away (that file is readable by every local user):
+sudo git -C /opt/pivault remote set-url origin https://github.com/AdiThomas/pivault.git
+sudo /opt/pivault/scripts/pi-bootstrap.sh
+```
+
+Later pulls (`sudo git -C /opt/pivault pull`) ask for a user name (`x-access-token`) and the
+token as the password. To not retype it, store it for root only:
+`sudo git -C /opt/pivault config credential.helper 'store --file=/root/.git-credentials'`
+and enter it once more on the next pull. (If you skip the `set-url` line, the bootstrap script
+does this for you: it moves the token from `.git/config` into `/root/.git-credentials`.)
+
+`/opt/pivault` is owned by **root** after the script runs, because root runs code from it
+(pi-agent, backup timer). Update it with `sudo git -C /opt/pivault pull`, not as your user.
+`deploy/.env` is `root:docker` mode 0640: `docker compose` works for you, editing needs `sudo`.
+
+The script installs Docker, Tailscale, ufw, smartmontools and git, creates the `pivault` group
 (gid 1500), writes `deploy/.env` with random database password and JWT secret, asks for the
 admin email and password you will log in with, installs the pi-agent service and the nightly
-backup timer, starts Tailscale, builds and starts the stack, and prints your URL. You can
-re-run it at any time; it skips what is already done.
+backup timer, starts Tailscale, switches on the firewall, builds and starts the stack, and
+prints your URL. You can re-run it at any time; it skips what is already done.
+
+**Network exposure.** The firewall (ufw) allows SSH and mDNS (`pivault.local`) from your LAN,
+everything arriving over Tailscale (`tailscale0`), and denies all other incoming traffic.
+Docker-published ports bypass ufw, so the script also publishes Caddy's port 443 on the Pi's
+**Tailscale IP only** (`PIVAULT_BIND_ADDR` in `deploy/.env`): the app is not reachable from the
+LAN at all, only over the tailnet. It also sets `net.ipv4.ip_nonlocal_bind=1` so Caddy starts
+after a reboot even if Tailscale is not up yet. If Caddy is down anyway after Tailscale was
+off (or the Tailscale IP changed, e.g. after re-adding the machine to the tailnet): re-run the
+script, or `cd /opt/pivault/deploy && docker compose up -d` once `tailscale status` works.
 
 During `tailscale up` it prints a login link: open it on your PC and sign in.
 
@@ -128,7 +160,15 @@ ansible-playbook site.yml --ask-vault-pass
 
 The `docker` role reboots the Pi once (memory cgroup); the playbook waits and continues.
 Enable **MagicDNS** and **HTTPS Certificates** in the Tailscale admin console as in 4A.
-Private repository: put an `x-access-token` URL in `pivault_repo_url` as in 4A.
+Private repository: put an `x-access-token` URL in `pivault_repo_url` as in 4A (that URL,
+token included, ends up in `/opt/pivault/.git/config`; prefer 4A's token handling if that
+matters to you).
+
+Ansible's ufw rules match 4A (SSH from the LAN, everything on `tailscale0`), but Docker-published
+ports bypass ufw: after the first run, set `pivault_bind_addr` in `group_vars/all.yml` to the
+Pi's Tailscale IP (`tailscale ip -4` on the Pi) and run the playbook again, so port 443 is not
+reachable from the LAN. If Caddy does not come up after a reboot because Tailscale was late,
+`docker compose up -d` in `/opt/pivault/deploy` once Tailscale is up.
 
 ---
 
@@ -150,7 +190,9 @@ should see `{"status":"ok"}`. Any other path, including `/metrics`, answers 404 
 | Symptom | Fix |
 | --- | --- |
 | Browser: certificate error, `ERR_SSL_PROTOCOL_ERROR`, or Caddy logs `tls.obtain ... tailscale` / `no certificate available` | HTTPS Certificates or MagicDNS are not enabled in the Tailscale admin console (DNS page). Enable both, then `docker compose restart caddy`. The first certificate can take a minute. |
-| Caddy logs `connect: no such file or directory` for `tailscaled.sock` | Tailscale is not running on the Pi: `sudo systemctl status tailscaled`, `sudo tailscale up`. |
+| Caddy logs `connect: no such file or directory` for `tailscaled.sock` | Tailscale is not running on the Pi: `sudo systemctl status tailscaled`, `sudo tailscale up`. (The whole `/var/run/tailscale` directory is mounted, so Caddy picks the socket up again by itself once tailscaled is back.) |
+| caddy `Exited`, `cannot assign requested address` | 443 is bound to a Tailscale IP the Pi no longer has. Re-run the bootstrap (it updates `PIVAULT_BIND_ADDR`) or fix it in `deploy/.env`, then `docker compose up -d`. |
+| Upload fails with 507 / app says the server is full | Less than 10 GiB would be left free (`PIVAULT_MIN_FREE_BYTES`). Empty the trash in the app, `df -h /srv/pivault`, or move to the SSDs. |
 | `PIVAULT_HOST` is wrong (renamed machine or tailnet) | Re-run `sudo /opt/pivault/scripts/pi-bootstrap.sh` (it updates it), then `docker compose up -d`. |
 | api stays `starting` / `unhealthy` | `docker compose logs --tail 100 api`. Usual causes: weak `PIVAULT_JWT_SECRET` (needs 32+ chars), database password changed after the first start. |
 | `set STORAGE_PATH in .env` | `deploy/.env` is missing lines; compare with `deploy/.env.example`. |
@@ -165,6 +207,7 @@ docker compose logs -f --tail 100 api    # follow one service (api, worker, cadd
 docker compose up -d                     # start / apply .env changes
 docker compose restart caddy
 sudo systemctl list-timers 'pivault*'    # next backup
+sudo git -C /opt/pivault pull && docker compose up -d --build   # update (checkout is root-owned)
 sudo /opt/pivault/scripts/backup.sh      # run a backup now (log: /var/log/pivault-backup.log)
 ```
 
@@ -174,9 +217,15 @@ sudo /opt/pivault/scripts/backup.sh      # run a backup now (log: /var/log/pivau
 
 No Mac and no Apple Developer account needed for this.
 
+> [!IMPORTANT]
+> **Before the first backup:** in the app's **Backup** tab, turn **off "Include videos"** until
+> your SSDs are installed. Videos fill a 120 GB card fast. The server also refuses any upload
+> that would leave less than **10 GB free** (HTTP 507, shown as "server is full"), so the card
+> never fills up completely and takes the database with it.
+
 1. On the iPhone: install **Tailscale** (log in to the same tailnet) and **Expo Go** from the App Store.
-2. On Windows: install Node.js 22 LTS and Git (`winget install OpenJS.NodeJS.LTS Git.Git`),
-   open a new PowerShell:
+2. On Windows: install Node.js (22 LTS or any newer LTS is fine) and Git
+   (`winget install OpenJS.NodeJS.LTS Git.Git`), open a new PowerShell:
 
    ```powershell
    git clone https://github.com/AdiThomas/pivault.git
@@ -193,6 +242,8 @@ No Mac and no Apple Developer account needed for this.
 Notes: Expo Go from the App Store only runs the newest Expo SDK; if it says the project is
 incompatible, update `expo` in `mobile/`. Background backup is limited in Expo Go; a real
 build needs the Apple Developer Program (README, "Installing the app on your iPhone").
+**Face ID does not work in Expo Go**: the app falls back to asking for your password. Face ID
+works once you install a development (or preview) build later.
 
 ## Optional: backend on the PC
 

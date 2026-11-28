@@ -2,6 +2,7 @@ from fastapi import APIRouter
 from sqlalchemy import func, select
 
 from app import storage
+from app.config import get_settings
 from app.deps import DB, CurrentUser
 from app.models import Asset, AssetKind
 from app.schemas import StatsOut
@@ -23,6 +24,7 @@ async def stats(user: CurrentUser, db: DB) -> StatsOut:
     )
     counts = {k: (n, b) for k, n, b in rows}
     total, free = storage.disk_usage()
+    min_free = get_settings().min_free_bytes
     return StatsOut(
         photos=counts.get(AssetKind.photo, (0, 0))[0],
         videos=counts.get(AssetKind.video, (0, 0))[0],
@@ -30,4 +32,6 @@ async def stats(user: CurrentUser, db: DB) -> StatsOut:
         bytes_used=sum(b for _, b in counts.values()),
         disk_total_bytes=total,
         disk_free_bytes=free,
+        min_free_bytes=min_free,
+        low_space=free < min_free,
     )

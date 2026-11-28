@@ -7,7 +7,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     """All configuration comes from environment variables (or a .env file)."""
 
-    model_config = SettingsConfigDict(env_file=".env", env_prefix="PIVAULT_", extra="ignore")
+    # env_ignore_empty: docker-compose.yml passes every setting as ${PIVAULT_X:-}, so one left
+    # out of deploy/.env arrives as "" and must fall back to the default below.
+    model_config = SettingsConfigDict(
+        env_file=".env", env_prefix="PIVAULT_", extra="ignore", env_ignore_empty=True
+    )
 
     database_url: str = "postgresql+asyncpg://pivault:pivault@postgres:5432/pivault"
     redis_url: str = "redis://redis:6379/0"
@@ -21,6 +25,9 @@ class Settings(BaseSettings):
     admin_password: str | None = None
 
     max_upload_bytes: int = 10 * 1024**3  # 10 GB
+    # Uploads are refused (HTTP 507) when they would leave less than this free on storage_root.
+    # Until the SSDs arrive the SD card also holds the OS and Postgres: a full card stops both.
+    min_free_bytes: int = 10 * 1024**3  # 10 GiB
     # Run thumbnailing inside the API process instead of the worker (handy for dev and tests).
     process_inline: bool = False
     # Production schema changes go through Alembic (see entrypoint.sh). Tests and the dev
@@ -30,6 +37,9 @@ class Settings(BaseSettings):
     cookie_secure: bool = True
     trash_retention_days: int = 30
     upload_idle_hours: int = 24
+    # How long a finished tus upload still answers HEAD/PATCH with its Upload-Asset-Id, so a
+    # client that lost the final response can recover the asset id instead of re-uploading.
+    upload_tombstone_hours: int = 24
 
     # Host control agent (pi-agent/), reached over a Unix socket mounted into the container.
     agent_socket: str = "/run/pivault-agent/agent.sock"

@@ -3,17 +3,42 @@
 Bytes are appended to storage_root/pivault/tmp/tus/<upload id> (a server-made UUID; the
 client's filename is metadata only). When the last byte lands the file takes the same
 ingest path as a plain multipart upload.
+
+Client contract (what the iPhone app relies on, beyond plain tus):
+
+* POST /api/uploads with Upload-Length -> 201 + Location. 413 if larger than Tus-Max-Size,
+  507 Insufficient Storage if the file would leave less than PIVAULT_MIN_FREE_BYTES free
+  (do not retry right away; tell the user the server is full).
+* PATCH appends at Upload-Offset. 409 means the offset is wrong: HEAD and resume from the
+  offset it reports. 507 means the server is (nearly) full: whatever arrived is kept, resume
+  later. 423 means another request is still writing this upload: wait and HEAD.
+* The PATCH that delivers the last byte also finalizes: its 204 carries Upload-Asset-Id and
+  Upload-Duplicate. The server hashes each chunk as it arrives, so this is normally quick;
+  after a server restart mid-upload it re-reads the whole file once.
+* Recovering a lost final response: if the final PATCH timed out or failed, HEAD the upload.
+  - Upload-Offset == Upload-Length and Upload-Asset-Id present: it finished; use that id.
+  - Upload-Offset == Upload-Length and no Upload-Asset-Id: finalizing failed (or is still
+    running). Send a PATCH with Upload-Offset == Upload-Length and an empty body to retry it;
+    its 204 carries Upload-Asset-Id.
+  - 404: the upload expired or was terminated; start a new one (dedup makes that cheap on the
+    server's side: the response says Upload-Duplicate: true if the bytes are already there).
+  A finished upload keeps answering HEAD (and that empty PATCH) for PIVAULT_UPLOAD_TOMBSTONE_HOURS
+  (24 h). DELETE on a finished upload only forgets the tombstone; the asset stays.
+* 410 on PATCH: the partial data is gone (e.g. cleaned up); start a new upload.
 """
 
 import asyncio
 import base64
 import binascii
+import hashlib
 import uuid
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
-from sqlalchemy import delete
+from sqlalchemy import update
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -34,6 +59,30 @@ router = APIRouter(prefix=PREFIX, tags=["uploads"])
 # Uploads with a PATCH in progress. tus wants one writer per upload; the API runs as a single
 # uvicorn process, so an in-process set is enough (a second process would need a DB lock).
 _busy: set[uuid.UUID] = set()
+
+# Running sha256 of each upload, keyed by upload id: (bytes hashed, hashlib object). Chunks are
+# appended strictly in order, so a state that covers exactly [0, offset) can be continued by the
+# next PATCH and finished by the last one without re-reading the file. hashlib objects cannot be
+# persisted, so this lives in the process; on a miss (restart, eviction, an offset the state does
+# not cover) the upload is simply no longer tracked and finalize re-hashes the file once.
+HASH_CACHE_SIZE = 256
+_hashes: OrderedDict[uuid.UUID, tuple[int, Any]] = OrderedDict()
+
+
+def _hasher_for(upload_id: uuid.UUID, offset: int) -> Any | None:
+    """A private copy of the running hash at `offset`, a fresh one at 0, or None (untracked)."""
+    entry = _hashes.get(upload_id)
+    if entry is not None and entry[0] == offset:
+        _hashes.move_to_end(upload_id)
+        return entry[1].copy()  # a copy: a failed PATCH leaves the cached state untouched
+    return hashlib.sha256() if offset == 0 else None
+
+
+def _remember_hash(upload_id: uuid.UUID, offset: int, hasher: Any) -> None:
+    _hashes[upload_id] = (offset, hasher)
+    _hashes.move_to_end(upload_id)
+    while len(_hashes) > HASH_CACHE_SIZE:
+        _hashes.popitem(last=False)
 
 
 class TusHeaderMiddleware:
@@ -122,14 +171,25 @@ async def _owned_upload(db: DB, user_id: uuid.UUID, upload_id: uuid.UUID) -> Upl
     return upload
 
 
-async def _append(request: Request, path: Path, start: int, room: int) -> tuple[int, str]:
+def _write(out: Any, buffer: bytearray, hasher: Any | None) -> None:
+    out.write(buffer)
+    if hasher is not None:
+        hasher.update(buffer)
+
+
+async def _append(
+    request: Request, path: Path, start: int, room: int, hasher: Any | None
+) -> tuple[int, str]:
     """Stream the request body onto the file at `start`, never more than `room` bytes.
 
-    Never holds more than about one chunk in memory. Returns (bytes written, outcome) where
-    outcome is "ok", "overflow" (body larger than the declared length) or "disconnected";
-    whatever was written before either problem is kept so the client can resume.
+    Never holds more than about one chunk in memory. Every written byte also goes through
+    `hasher` (when tracked). Returns (bytes written, outcome) where outcome is "ok",
+    "overflow" (body larger than the declared length), "disconnected" or "no_space" (free
+    space fell below the reserve); whatever was written before a problem is kept so the
+    client can resume.
     """
     written = 0
+    since_check = 0
     outcome = "ok"
     buffer = bytearray()
     with path.open("r+b") as out:
@@ -142,22 +202,33 @@ async def _append(request: Request, path: Path, start: int, room: int) -> tuple[
                     break
                 buffer += chunk
                 if len(buffer) >= storage.CHUNK:
-                    await asyncio.to_thread(out.write, buffer)  # disk I/O off the event loop
+                    # Disk I/O and hashing off the event loop.
+                    await asyncio.to_thread(_write, out, buffer, hasher)
                     written += len(buffer)
+                    since_check += len(buffer)
                     buffer = bytearray()
+                    if since_check >= storage.SPACE_CHECK_EVERY:
+                        since_check = 0
+                        if storage.low_space():
+                            outcome = "no_space"
+                            break
         except ClientDisconnect:
             outcome = "disconnected"
         if buffer:
-            await asyncio.to_thread(out.write, buffer)
+            await asyncio.to_thread(_write, out, buffer, hasher)
             written += len(buffer)
     return written, outcome
 
 
 async def _finalize(request: Request, db: DB, upload: Upload) -> dict[str, str]:
-    """All bytes are here: hash, hand over to the shared ingest path, drop the upload row."""
+    """All bytes are here: hash, hand over to the shared ingest path, leave a tombstone."""
     upload_id, owner_id, size, meta = upload.id, upload.owner_id, upload.length, dict(upload.meta)
     path = storage.tus_path(upload_id)
-    sha256 = await asyncio.to_thread(storage.sha256_file, path)
+    cached = _hashes.get(upload_id)
+    if cached is not None and cached[0] == size:
+        sha256 = cached[1].hexdigest()  # common case: hashed chunk by chunk as it arrived
+    else:
+        sha256 = await asyncio.to_thread(storage.sha256_file, path)
 
     # Checked at creation, but the device or folder may have been removed since.
     device_id = _meta_uuid(meta, "device_id")
@@ -183,8 +254,12 @@ async def _finalize(request: Request, db: DB, upload: Upload) -> dict[str, str]:
         created_at=_meta_datetime(meta),
         folder_id=folder_id,
     )
-    await db.execute(delete(Upload).where(Upload.id == upload_id))
+    # Keep the row as a tombstone (no data file any more) so HEAD can still name the asset.
+    await db.execute(
+        update(Upload).where(Upload.id == upload_id).values(asset_id=asset.id, updated_at=utcnow())
+    )
     await db.commit()
+    _hashes.pop(upload_id, None)
     return {"Upload-Asset-Id": str(asset.id), "Upload-Duplicate": "true" if duplicate else "false"}
 
 
@@ -210,6 +285,8 @@ async def create_upload(request: Request, user: CurrentUser, db: DB) -> Response
     length = _int_header(request, "Upload-Length")
     if length > get_settings().max_upload_bytes:
         raise HTTPException(413, "File too large")
+    if length > 0:
+        storage.ensure_space(length)  # 507 before a single byte is accepted
     meta = _parse_metadata(request.headers.get("Upload-Metadata"))
     if (device_id := _meta_uuid(meta, "device_id")) is not None:
         await owned_device(db, user.id, device_id)
@@ -245,6 +322,8 @@ async def upload_status(
     }
     if upload.meta:
         headers["Upload-Metadata"] = _encode_metadata(upload.meta)
+    if upload.asset_id is not None:  # finished: tell a client that missed the final response
+        headers["Upload-Asset-Id"] = str(upload.asset_id)
     return Response(status_code=status.HTTP_200_OK, headers=headers)
 
 
@@ -260,6 +339,15 @@ async def append_upload(
         )
     client_offset = _int_header(request, "Upload-Offset")
     upload = await _owned_upload(db, user.id, upload_id)
+    if upload.asset_id is not None:
+        # Already finished; the client probably missed the final response. Answer the
+        # finishing PATCH again (idempotent) instead of making it upload everything anew.
+        if client_offset != upload.length:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Upload-Offset does not match")
+        return Response(
+            status_code=status.HTTP_204_NO_CONTENT,
+            headers={"Upload-Offset": str(upload.length), "Upload-Asset-Id": str(upload.asset_id)},
+        )
     if upload_id in _busy:
         raise HTTPException(status.HTTP_423_LOCKED, "Another request is writing this upload")
     _busy.add(upload_id)
@@ -270,22 +358,30 @@ async def append_upload(
         if not path.exists():
             await db.delete(upload)
             await db.commit()
+            _hashes.pop(upload_id, None)
             raise HTTPException(status.HTTP_410_GONE, "Upload data is gone; start again")
+        remaining = upload.length - upload.offset
+        if remaining:  # an empty PATCH at the end only (re-)runs finalize: no new bytes
+            storage.ensure_space(remaining)
 
         # Mark it active first so the idle-upload cleanup leaves a long transfer alone.
         upload.updated_at = utcnow()
         await db.commit()
 
-        written, outcome = await _append(
-            request, path, upload.offset, upload.length - upload.offset
-        )
+        hasher = _hasher_for(upload_id, upload.offset)
+        written, outcome = await _append(request, path, upload.offset, remaining, hasher)
         upload.offset += written
         upload.updated_at = utcnow()
         await db.commit()
+        if hasher is not None:
+            _remember_hash(upload_id, upload.offset, hasher)
         if outcome == "overflow":
             raise HTTPException(413, "Body exceeds the declared Upload-Length")
         if outcome == "disconnected":
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Client disconnected")
+        if outcome == "no_space" and upload.offset < upload.length:
+            storage.ensure_space(upload.length - upload.offset)  # raises 507 with the details
+        # (all bytes made it despite the low space: finalizing moves the file, needs no more)
 
         headers = {"Upload-Offset": str(upload.offset)}
         if upload.offset == upload.length:
@@ -303,7 +399,9 @@ async def terminate_upload(
     upload = await _owned_upload(db, user.id, upload_id)
     if upload_id in _busy:
         raise HTTPException(status.HTTP_423_LOCKED, "Another request is writing this upload")
+    # On a finished upload this only forgets the tombstone; the asset stays.
     await db.delete(upload)
     await db.commit()
+    _hashes.pop(upload_id, None)
     storage.tus_path(upload_id).unlink(missing_ok=True)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

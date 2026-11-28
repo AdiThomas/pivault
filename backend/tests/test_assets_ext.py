@@ -136,12 +136,15 @@ def test_bulk_actions(client: TestClient, user: Headers) -> None:
     assert r.json()["ok"] == 1
     assert client.get(f"/api/assets/{a}", headers=user).json()["deleted_at"] is None
 
-    # Purge works on live (a) and trashed (c) assets alike.
+    # Purge only empties the trash: the live asset (a) is refused and kept, c is removed.
     r = client.post("/api/assets/bulk", headers=user, json={"action": "purge", "ids": [a, c]})
-    assert r.json() == {"ok": 2, "failed": []}
-    assert client.get(f"/api/assets/{a}", headers=user).status_code == 404
+    assert r.json() == {"ok": 1, "failed": [{"id": a, "reason": "not_in_trash"}]}
+    assert client.get(f"/api/assets/{a}", headers=user).status_code == 200
     assert client.get("/api/trash", headers=user).json()["items"] == []
     assert client.get(f"/api/assets/{b}", headers=user).status_code == 200
+    # Permanent single delete still works on a live asset.
+    assert client.delete(f"/api/assets/{a}?permanent=true", headers=user).status_code == 204
+    assert client.get(f"/api/assets/{a}", headers=user).status_code == 404
 
 
 def test_bulk_validation(client: TestClient, user: Headers) -> None:

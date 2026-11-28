@@ -120,7 +120,11 @@ class RefreshToken(Base):
 
 
 class Upload(Base):
-    """An in-flight resumable (tus) upload. Bytes live at tmp/tus/<id> until it completes."""
+    """A resumable (tus) upload. Bytes live at tmp/tus/<id> until it completes.
+
+    A finished upload keeps its row for upload_tombstone_hours with asset_id set (and no data
+    file), so a client that missed the final response can still learn the asset id.
+    """
 
     __tablename__ = "uploads"
 
@@ -132,6 +136,9 @@ class Upload(Base):
     offset: Mapped[int] = mapped_column(BigInteger, default=0)
     # "metadata" is reserved on declarative classes, hence the attribute name.
     meta: Mapped[dict[str, str]] = mapped_column("metadata", JSON, default=dict)
+    asset_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("assets.id", ondelete="CASCADE", name="fk_uploads_asset_id"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 

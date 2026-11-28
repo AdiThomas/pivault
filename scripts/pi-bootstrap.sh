@@ -3,7 +3,8 @@
 # Puts everything on the microSD card (sdcard mode); scripts/migrate-to-pool.sh moves the data
 # to the SSDs later.
 #
-# Usage (as the user you created in Raspberry Pi Imager):
+# Usage (as the user you created in Raspberry Pi Imager; Raspberry Pi OS Lite 64-bit, Trixie or
+# Bookworm):
 #   sudo apt-get install -y git
 #   sudo git clone https://github.com/<you>/pivault.git /opt/pivault
 #   sudo /opt/pivault/scripts/pi-bootstrap.sh
@@ -13,20 +14,28 @@
 #
 # What it does:
 #   1. apt: Docker Engine + Compose plugin (Docker's repo), Tailscale (Tailscale's repo),
-#      git, smartmontools, rsync, jq, openssl, python3-venv; enables the memory cgroup
-#   2. group `pivault` (gid 1500), /opt/pivault owned by you, data dirs under /srv/pivault
+#      git, smartmontools, rsync, jq, openssl, python3-venv, ufw; enables the memory cgroup
+#   2. group `pivault` (gid 1500), /opt/pivault owned by root (it holds scripts root runs; a
+#      token in the clone URL is moved to root's git credential store), data dirs under
+#      /srv/pivault
 #   3. deploy/.env: random POSTGRES_PASSWORD and PIVAULT_JWT_SECRET (openssl), asks for the
 #      admin email and password
 #   4. pi-agent: root-owned venv, systemd unit + drop-in (PIVAULT_AGENT_SOCKET_GID), started
 #   5. nightly backup timer (scripts/backup.sh; only a database dump until restic is set up)
-#   6. `tailscale up` (prints a login link the first time), PIVAULT_HOST from MagicDNS
-#   7. docker compose up -d --build, waits for health, prints https://<host>.<tailnet>.ts.net
+#   6. `tailscale up` (prints a login link the first time), PIVAULT_HOST from MagicDNS,
+#      PIVAULT_BIND_ADDR = the Pi's Tailscale IPv4 (port 443 stays off the LAN; Docker-published
+#      ports bypass ufw), net.ipv4.ip_nonlocal_bind=1 so Caddy starts even before tailscaled
+#      has its address after a reboot
+#   7. ufw: SSH and mDNS from the LAN, everything on tailscale0, deny other incoming
+#   8. docker compose up -d --build, waits for health, prints https://<host>.<tailnet>.ts.net
 #
 # Environment (all optional, for unattended runs):
 #   PIVAULT_ADMIN_EMAIL, PIVAULT_ADMIN_PASSWORD   skip the questions
 #   TS_AUTHKEY             Tailscale auth key instead of the interactive login link
 #   PIVAULT_TAILSCALE_SSH  1 = also enable Tailscale SSH (needed by the release deploy job)
 #   PIVAULT_REPO_URL       clone from here when the script is not already in /opt/pivault
+#   PIVAULT_LAN_CIDR       network allowed to SSH in (default: the network of the default route)
+#   PIVAULT_UFW            0 = leave the firewall alone
 #   HEALTH_TIMEOUT         seconds to wait for the stack (default 900: the first build is slow)
 set -euo pipefail
 
@@ -44,7 +53,7 @@ REBOOT_NEEDED=0
 step() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 note() { printf '    %s\n' "$*"; }
 
-[ "${1:-}" != "-h" ] && [ "${1:-}" != "--help" ] || { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
+[ "${1:-}" != "-h" ] && [ "${1:-}" != "--help" ] || { sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
 need_root
 LOGIN_USER=${SUDO_USER:-}
 [ -n "$LOGIN_USER" ] && [ "$LOGIN_USER" != root ] ||
@@ -52,12 +61,18 @@ LOGIN_USER=${SUDO_USER:-}
 . /etc/os-release
 CODENAME=${VERSION_CODENAME:-bookworm}
 ARCH=$(dpkg --print-architecture)
+# Docker's and Tailscale's Debian repositories both carry bookworm (12) and trixie (13).
+case "$CODENAME" in
+  bookworm | trixie) ;;
+  *) note "WARNING: untested release '$CODENAME' (expected trixie or bookworm); continuing" ;;
+esac
+[ "$ARCH" = arm64 ] || note "WARNING: architecture $ARCH; PiVault is built for 64-bit (arm64)"
 export DEBIAN_FRONTEND=noninteractive
 
 # ---- 1. packages ---------------------------------------------------------------------------
 step "Installing packages"
 apt-get update -qq
-apt-get install -y -qq ca-certificates curl git gnupg jq openssl python3-venv rsync smartmontools >/dev/null
+apt-get install -y -qq ca-certificates curl git gnupg jq openssl python3-venv rsync smartmontools ufw >/dev/null
 install -d -m 0755 /etc/apt/keyrings
 
 if ! command -v docker >/dev/null 2>&1; then
@@ -112,14 +127,39 @@ fi
 if [ ! -d "$PIVAULT_DIR/.git" ]; then
   repo_url=${PIVAULT_REPO_URL:-$(git -C "$SCRIPT_DIR/.." config --get remote.origin.url 2>/dev/null || true)}
   [ -n "$repo_url" ] || die "set PIVAULT_REPO_URL to your repository URL"
-  note "cloning $repo_url to $PIVAULT_DIR"
+  note "cloning ${repo_url/\/\/*@/\/\/***@} to $PIVAULT_DIR"
   git clone --quiet "$repo_url" "$PIVAULT_DIR"
 fi
-# Your user owns the checkout; the pi-agent venv stays root-owned (the agent runs as root).
-find "$PIVAULT_DIR" -path "$PIVAULT_DIR/pi-agent/.venv" -prune -o \
-  ! -user "$LOGIN_USER" -exec chown -h "$LOGIN_USER:$LOGIN_USER" {} +
 GIT=(git -c "safe.directory=$PIVAULT_DIR" -C "$PIVAULT_DIR")
-note "checkout: $("${GIT[@]}" log -1 --format='%h %s')"
+
+# A token in the clone URL (private repo) would sit in .git/config, readable by every local
+# user. Move it to root's credential store (/root/.git-credentials, mode 0600) instead; later
+# `sudo git -C /opt/pivault pull` runs find it there.
+origin=$("${GIT[@]}" config --get remote.origin.url 2>/dev/null || true)
+if [[ $origin =~ ^(https?)://([^/@]+)@([^/]+)(/.*)$ ]]; then
+  scheme=${BASH_REMATCH[1]} userinfo=${BASH_REMATCH[2]} host=${BASH_REMATCH[3]} path=${BASH_REMATCH[4]}
+  if [[ $userinfo == *:* ]]; then
+    cred_user=${userinfo%%:*} cred_pass=${userinfo#*:}
+  else # https://TOKEN@github.com/...
+    cred_user=x-access-token cred_pass=$userinfo
+  fi
+  "${GIT[@]}" config credential.helper 'store --file=/root/.git-credentials'
+  printf 'protocol=%s\nhost=%s\nusername=%s\npassword=%s\n\n' \
+    "$scheme" "$host" "$cred_user" "$cred_pass" | "${GIT[@]}" credential approve
+  "${GIT[@]}" remote set-url origin "$scheme://$host$path"
+  chmod 0600 /root/.git-credentials
+  note "moved the token out of .git/config into /root/.git-credentials (root only)"
+  unset origin userinfo cred_user cred_pass
+fi
+
+# Root owns the checkout: the pi-agent (root), the backup timer (root) and this script run code
+# from it, so the login user must not be able to change it. Update it with
+#   sudo git -C /opt/pivault pull
+# deploy/.env is the only file in it the stack reads at run time: root:docker 0640, so
+# `docker compose` works for members of the docker group (who are root-equivalent anyway).
+chown -R root:root "$PIVAULT_DIR"
+chmod -R go-w "$PIVAULT_DIR"
+note "checkout: $("${GIT[@]}" log -1 --format='%h %s') (owned by root)"
 
 for d in pivault pivault/originals pivault/thumbs pivault/files pivault/tmp pivault/db-dumps; do
   install -d -m 0750 -o "$APP_UID" -g "$APP_UID" "$SD_ROOT/storage/$d"
@@ -136,10 +176,12 @@ note "data: $SD_ROOT/storage   database: $SD_ROOT/postgres"
 step "deploy/.env"
 ENV_FILE="$PIVAULT_DIR/deploy/.env"
 if [ ! -f "$ENV_FILE" ]; then
-  install -m 0600 -o "$LOGIN_USER" -g "$LOGIN_USER" "$PIVAULT_DIR/deploy/.env.example" "$ENV_FILE"
+  install -m 0640 -o root -g docker "$PIVAULT_DIR/deploy/.env.example" "$ENV_FILE"
   note "created $ENV_FILE from .env.example"
 fi
-chmod 0600 "$ENV_FILE"
+# Secrets: root writes it, the docker group (needed for `docker compose`) can read it.
+chown root:docker "$ENV_FILE"
+chmod 0640 "$ENV_FILE"
 
 # set_if_empty KEY VALUE : only fills keys that are empty, missing or still the example value.
 set_if_empty() {
@@ -337,7 +379,55 @@ if [ "$(jq -r '.CertDomains // [] | length' <<<"$ts_json")" -eq 0 ]; then
 EOF
 fi
 
-# ---- 7. start ------------------------------------------------------------------------------
+# Publish 443 on the Tailscale address only. Docker-published ports bypass ufw, so with
+# 0.0.0.0 the login page would also answer on the LAN. An existing non-Tailscale value (for
+# example an explicit 0.0.0.0) is left alone.
+TS_IP=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
+bind_addr=$(env_get "$ENV_FILE" PIVAULT_BIND_ADDR)
+if [ -n "$TS_IP" ] && { [ -z "$bind_addr" ] || [[ $bind_addr == 100.* && $bind_addr != "$TS_IP" ]]; }; then
+  env_set "$ENV_FILE" PIVAULT_BIND_ADDR "$TS_IP"
+  note "PIVAULT_BIND_ADDR=$TS_IP (port 443 only on the tailnet)"
+elif [ -n "$bind_addr" ] && [ "$bind_addr" != "$TS_IP" ]; then
+  note "PIVAULT_BIND_ADDR=$bind_addr kept as set in deploy/.env"
+fi
+# After a reboot Docker may start Caddy before tailscaled has put its address on tailscale0.
+# Binding a not-yet-present address then fails and Docker does not retry; this sysctl lets the
+# bind succeed, and traffic flows as soon as the address appears.
+SYSCTL_CONF=/etc/sysctl.d/60-pivault-nonlocal-bind.conf
+if [ ! -f "$SYSCTL_CONF" ]; then
+  printf '# Written by scripts/pi-bootstrap.sh: Caddy publishes 443 on the Tailscale IP, which\n# may not exist yet when Docker starts.\nnet.ipv4.ip_nonlocal_bind = 1\n' \
+    >"$SYSCTL_CONF"
+fi
+sysctl -q -p "$SYSCTL_CONF" >/dev/null
+
+# ---- 7. firewall ---------------------------------------------------------------------------
+step "Firewall (ufw)"
+if [ "${PIVAULT_UFW:-1}" = 0 ]; then
+  note "PIVAULT_UFW=0: leaving ufw alone"
+else
+  lan_cidr=${PIVAULT_LAN_CIDR:-}
+  if [ -z "$lan_cidr" ]; then
+    lan_dev=$(ip -o -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
+    lan_addr=$(ip -o -4 addr show dev "${lan_dev:-none}" 2>/dev/null | awk '{print $4; exit}')
+    [ -z "$lan_addr" ] ||
+      lan_cidr=$(python3 -c 'import ipaddress, sys; print(ipaddress.ip_interface(sys.argv[1]).network)' "$lan_addr")
+  fi
+  if [ -z "$lan_cidr" ]; then
+    note "WARNING: could not work out the LAN network; ufw NOT enabled (set PIVAULT_LAN_CIDR and re-run)"
+  else
+    # Allow rules first, so enabling the firewall never cuts off this SSH session.
+    ufw allow proto tcp from "$lan_cidr" to any port 22 comment 'SSH from the LAN' >/dev/null
+    ufw allow proto udp from "$lan_cidr" to any port 5353 comment 'mDNS (pivault.local)' >/dev/null
+    ufw allow in on tailscale0 comment 'Tailscale' >/dev/null
+    ufw default deny incoming >/dev/null
+    ufw default allow outgoing >/dev/null
+    ufw --force enable >/dev/null
+    note "ufw on: SSH + mDNS from $lan_cidr, everything over tailscale0, other incoming denied"
+    note "(Docker-published ports skip ufw: 443 is safe because it is bound to $TS_IP only)"
+  fi
+fi
+
+# ---- 8. start ------------------------------------------------------------------------------
 step "Starting PiVault (the first build on the Pi takes several minutes)"
 cd "$PIVAULT_DIR/deploy"
 compose_args=(up -d --remove-orphans)
@@ -366,7 +456,11 @@ cat <<EOF
   Log in with $(env_get "$ENV_FILE" PIVAULT_ADMIN_EMAIL) and the password you chose.
 
   Data lives on the SD card for now ($SD_ROOT). When the SSDs arrive: deploy/SETUP.md,
-  "When the drives arrive".
+  "When the drives arrive". Uploads are refused (HTTP 507) once they would leave less than
+  10 GiB free (PIVAULT_MIN_FREE_BYTES).
+
+  !! Until restic is configured (/etc/pivault/backup.env: offsite or an external drive), your
+  !! photos exist ONLY on this SD card. Keep iCloud Photos on.
 EOF
 if [ "$REBOOT_NEEDED" -eq 1 ]; then
   printf '\n  Reboot once so the container memory limits take effect:  sudo reboot\n'

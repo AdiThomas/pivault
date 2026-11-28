@@ -15,7 +15,7 @@ iPhone app (Expo) ──Tailscale──► Caddy ──► FastAPI ──► Pos
 | `mobile/` | React Native, Expo SDK 58, expo-router, TanStack Query, FlashList, expo-image, expo-video |
 | `pi-agent/` | Python, FastAPI over a Unix socket, systemd |
 | `deploy/` | Docker Compose, Caddy (HTTPS via Tailscale), Postgres 16, Redis 7, optional Prometheus + Grafana |
-| `infra/` | Ansible (Raspberry Pi OS Lite 64-bit, Bookworm) |
+| `infra/` | Ansible (Raspberry Pi OS Lite 64-bit, Trixie or Bookworm) |
 | `scripts/` | Bootstrap, SD-card-to-SSD migration, nightly `pg_dump` + SnapRAID sync + restic backup, restore drill |
 | `.github/` | CI (backend, agent, mobile, ops), arm64 image release to GHCR + Tailscale SSH deploy |
 
@@ -43,6 +43,11 @@ the SSDs.
 
 `PIVAULT_STORAGE_MODE`, `STORAGE_PATH` and `POSTGRES_PATH` in `deploy/.env` select it (Ansible:
 `pivault_storage_mode`). `scripts/migrate-to-pool.sh` moves a running install from one to the other.
+
+Uploads (tus and multipart) are refused with HTTP 507 when they would leave less than
+`PIVAULT_MIN_FREE_BYTES` (default 10 GiB) free on the storage disk; `/api/stats` reports
+`min_free_bytes` and `low_space`. In `sdcard` mode that disk also holds the OS and Postgres.
+Until restic is configured, photos exist only on the SD card: keep iCloud Photos on.
 
 ## Checks
 

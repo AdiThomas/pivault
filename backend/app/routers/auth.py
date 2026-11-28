@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from app.config import get_settings
 from app.deps import DB, CurrentUser
-from app.models import Device, RefreshToken, User, as_utc
+from app.models import Device, RefreshToken, User, as_utc, utcnow
 from app.schemas import LoginIn, RefreshIn, TokenPair, UserOut
 from app.security import (
     create_access_token,
@@ -100,8 +100,18 @@ async def login(body: LoginIn, request: Request, response: Response, db: DB) -> 
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Wrong email or password")
     device_id = None
     if body.device_name:
-        device = Device(user_id=user.id, name=body.device_name)
-        db.add(device)
+        # Same name = same phone: reuse its Device row, so after a reinstall or re-login the
+        # photos it already backed up still count as present in /assets/check.
+        device = await db.scalar(
+            select(Device)
+            .where(Device.user_id == user.id, Device.name == body.device_name)
+            .order_by(Device.last_seen_at.desc(), Device.id)
+            .limit(1)
+        )
+        if device is None:
+            device = Device(user_id=user.id, name=body.device_name)
+            db.add(device)
+        device.last_seen_at = utcnow()
         await db.flush()
         device_id = device.id
     return await _issue_tokens(db, user, response, use_cookie=body.use_cookie, device_id=device_id)

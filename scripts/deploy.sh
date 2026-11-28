@@ -4,7 +4,9 @@
 #
 # Usage:  /opt/pivault/scripts/deploy.sh TAG IMAGE
 #   e.g.  deploy.sh v1.2.0 ghcr.io/you/pivault-api:v1.2.0
-#   Run as the login user (member of the docker group), not root.
+#   Run as the login user (member of the docker group), not root. When the checkout is
+#   root-owned (pi-bootstrap.sh does that), git and deploy/.env changes go through `sudo -n`,
+#   so the user needs passwordless sudo.
 #
 # What it does:
 #   1. git fetch --tags && git checkout TAG in $PIVAULT_DIR (default /opt/pivault)
@@ -18,7 +20,7 @@
 set -euo pipefail
 
 if [ $# -ne 2 ]; then
-  sed -n '2,16p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' >&2 || echo "usage: deploy.sh TAG IMAGE" >&2
+  sed -n '2,19p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' >&2 || echo "usage: deploy.sh TAG IMAGE" >&2
   exit 2
 fi
 TAG=$1
@@ -27,6 +29,19 @@ PIVAULT_DIR=${PIVAULT_DIR:-/opt/pivault}
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-120}
 
 say() { printf '%s %s\n' "$(date -Is)" "$*"; }
+
+# Root-owned checkout: write through sudo. safe.directory: git refuses repos owned by others.
+SUDO=()
+setup_sudo() {
+  if [ ! -w "$PIVAULT_DIR/.git" ] || [ ! -w "$PIVAULT_DIR/deploy/.env" ]; then
+    if ! sudo -n true 2>/dev/null </dev/null; then
+      say "$PIVAULT_DIR is not writable by $(id -un) and sudo needs a password; cannot deploy"
+      exit 1
+    fi
+    SUDO=(sudo -n)
+  fi
+}
+repo_git() { "${SUDO[@]}" git -c "safe.directory=$PIVAULT_DIR" -C "$PIVAULT_DIR" "$@"; }
 
 api_health() {
   local cid
@@ -50,9 +65,9 @@ wait_healthy() {
 persist_image() {
   local image=$1 env_file="$PIVAULT_DIR/deploy/.env"
   if grep -q '^PIVAULT_IMAGE=' "$env_file"; then
-    sed -i "s|^PIVAULT_IMAGE=.*|PIVAULT_IMAGE=$image|" "$env_file"
+    "${SUDO[@]}" sed -i "s|^PIVAULT_IMAGE=.*|PIVAULT_IMAGE=$image|" "$env_file"
   else
-    printf 'PIVAULT_IMAGE=%s\n' "$image" >>"$env_file"
+    printf 'PIVAULT_IMAGE=%s\n' "$image" | "${SUDO[@]}" tee -a "$env_file" >/dev/null
   fi
 }
 
@@ -60,7 +75,7 @@ persist_image() {
 # The stamp file is shared with the Ansible `pi_agent` role.
 refresh_agent() {
   local venv="$PIVAULT_DIR/pi-agent/.venv" want have=""
-  want=$(git -C "$PIVAULT_DIR" rev-parse "HEAD:pi-agent" 2>/dev/null) || return 0
+  want=$(repo_git rev-parse "HEAD:pi-agent" 2>/dev/null) || return 0
   [ -d "$venv" ] || { say "pi-agent venv not found (run the Ansible pi_agent role); skipping"; return 0; }
   [ -r "$venv/.installed-rev" ] && have=$(cat "$venv/.installed-rev")
   [ "$want" != "$have" ] || return 0
@@ -77,11 +92,12 @@ refresh_agent() {
 # Everything below runs inside main() so bash has read the whole script before any command
 # can touch stdin (the workflow pipes this file through `ssh ... bash -s`).
 main() {
+  setup_sudo
   cd "$PIVAULT_DIR"
-  previous_ref=$(git rev-parse HEAD)
+  previous_ref=$(repo_git rev-parse HEAD)
   say "fetching $TAG"
-  git fetch --tags --force --prune origin
-  git checkout --quiet --detach "$TAG"
+  repo_git fetch --tags --force --prune origin
+  repo_git checkout --quiet --detach "$TAG"
 
   cd "$PIVAULT_DIR/deploy"
   previous_image=""
@@ -92,7 +108,7 @@ main() {
 
   rollback() {
     say "ROLLING BACK"
-    git -C "$PIVAULT_DIR" checkout --quiet --detach "$previous_ref" || true
+    repo_git checkout --quiet --detach "$previous_ref" || true
     if [ -z "$previous_image" ]; then
       say "no previous image was running; nothing to roll back to"
       return

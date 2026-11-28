@@ -3173,6 +3173,14 @@
           "disk_free_bytes": {
             "type": "integer",
             "title": "Disk Free Bytes"
+          },
+          "min_free_bytes": {
+            "type": "integer",
+            "title": "Min Free Bytes"
+          },
+          "low_space": {
+            "type": "boolean",
+            "title": "Low Space"
           }
         },
         "type": "object",
@@ -3182,7 +3190,9 @@
           "files",
           "bytes_used",
           "disk_total_bytes",
-          "disk_free_bytes"
+          "disk_free_bytes",
+          "min_free_bytes",
+          "low_space"
         ],
         "title": "StatsOut"
       },

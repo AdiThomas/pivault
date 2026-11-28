@@ -66,4 +66,5 @@ app.include_router(pi.router)
 app.include_router(pi.audit_router)
 app.include_router(metrics.router)
 app.add_middleware(uploads.TusHeaderMiddleware)
+app.add_middleware(assets.UploadSpaceGuardMiddleware)
 app.add_middleware(metrics.MetricsMiddleware)  # added last = outermost: times everything

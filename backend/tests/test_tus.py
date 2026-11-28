@@ -99,9 +99,12 @@ def test_resumable_photo_upload_end_to_end(client: TestClient, user: Headers) ->
     assert client.get(f"/api/assets/{asset_id}/thumbnail", headers=user).status_code == 200
     assert client.get(f"/api/assets/{asset_id}/original", headers=user).content == data
 
-    # The upload resource and its temp file are gone once the asset exists.
-    assert client.head(url, headers=user).status_code == 404
+    # The temp file is gone once the asset exists; the upload answers as a tombstone.
     assert not storage.tus_path(_upload_id(url)).exists()
+    head = client.head(url, headers=user)
+    assert head.status_code == 200
+    assert head.headers["Upload-Offset"] == head.headers["Upload-Length"] == str(len(data))
+    assert head.headers["Upload-Asset-Id"] == asset_id
 
 
 def test_tus_shares_dedup_with_plain_upload(client: TestClient, user: Headers) -> None:
@@ -196,7 +199,8 @@ def test_empty_file_completes_on_creation(client: TestClient, user: Headers) -> 
     assert r.status_code == 201
     asset = client.get(f"/api/assets/{r.headers['Upload-Asset-Id']}", headers=user).json()
     assert asset["size_bytes"] == 0 and asset["original_name"] == "e.txt"
-    assert client.head(r.headers["Location"], headers=user).status_code == 404
+    head = client.head(r.headers["Location"], headers=user)
+    assert head.headers["Upload-Asset-Id"] == r.headers["Upload-Asset-Id"]
 
 
 def test_create_validation(client: TestClient, user: Headers, other: Headers, monkeypatch) -> None:
@@ -351,3 +355,169 @@ def test_stale_uploads_are_purged(client: TestClient, user: Headers, run: Run) -
     assert client.head(fresh, headers=user).status_code == 200
     assert storage.tus_path(_upload_id(fresh)).exists()
     assert run(purge_uploads_job, {}) == 0
+
+
+# ---------- incremental hashing, finalize retry, tombstones ----------
+
+
+def _sha_of(run: Run, asset_id: str) -> str:
+    async def _load() -> str:
+        async with SessionLocal() as db:
+            asset = await db.get(Asset, uuid.UUID(asset_id))
+            assert asset is not None
+            return asset.sha256
+
+    return run(_load)
+
+
+def test_final_patch_does_not_reread_the_file(
+    client: TestClient, user: Headers, run: Run, monkeypatch
+) -> None:
+    data = os.urandom(storage.CHUNK + 5000)
+    url = _create(client, user, len(data), filename="inc.bin")
+    cut = 777
+    assert _patch(client, user, url, 0, data[:cut]).status_code == 204
+
+    def no_full_rehash(path):  # pragma: no cover - only runs if the cache is not used
+        raise AssertionError("final PATCH re-hashed the whole file")
+
+    monkeypatch.setattr(storage, "sha256_file", no_full_rehash)
+    last = _patch(client, user, url, cut, data[cut:])
+    assert last.status_code == 204, last.text
+    assert _sha_of(run, last.headers["Upload-Asset-Id"]) == hashlib.sha256(data).hexdigest()
+    assert _upload_id(url) not in uploads_router._hashes
+
+
+def test_hash_cache_miss_falls_back_to_a_full_rehash(
+    client: TestClient, user: Headers, run: Run, monkeypatch
+) -> None:
+    data = os.urandom(3000)
+    url = _create(client, user, len(data), filename="miss.bin")
+    assert _patch(client, user, url, 0, data[:1000]).status_code == 204
+    uploads_router._hashes.clear()  # as after an API restart
+    assert _patch(client, user, url, 1000, data[1000:2000]).status_code == 204
+    assert _upload_id(url) not in uploads_router._hashes  # untracked from now on
+    calls = []
+    real = storage.sha256_file
+    monkeypatch.setattr(storage, "sha256_file", lambda p: calls.append(p) or real(p))
+    last = _patch(client, user, url, 2000, data[2000:])
+    assert last.status_code == 204
+    assert len(calls) == 1
+    assert _sha_of(run, last.headers["Upload-Asset-Id"]) == hashlib.sha256(data).hexdigest()
+
+
+def test_failed_write_keeps_cached_hash_consistent(
+    client: TestClient, user: Headers, run: Run, monkeypatch
+) -> None:
+    """A PATCH whose bytes are never recorded must not poison the running hash."""
+    data = os.urandom(2000)
+    url = _create(client, user, len(data), filename="fail.bin")
+    assert _patch(client, user, url, 0, data[:500]).status_code == 204
+
+    def broken(out, buffer, hasher):
+        hasher.update(buffer)  # hashed, then the write blows up
+        raise OSError("disk went away")
+
+    monkeypatch.setattr(uploads_router, "_write", broken)
+    with pytest.raises(OSError):
+        _patch(client, user, url, 500, b"garbage")
+    monkeypatch.undo()
+    assert client.head(url, headers=user).headers["Upload-Offset"] == "500"
+    last = _patch(client, user, url, 500, data[500:])
+    assert last.status_code == 204
+    assert _sha_of(run, last.headers["Upload-Asset-Id"]) == hashlib.sha256(data).hexdigest()
+
+
+def test_hash_cache_is_bounded(monkeypatch) -> None:
+    monkeypatch.setattr(uploads_router, "HASH_CACHE_SIZE", 2)
+    monkeypatch.setattr(uploads_router, "_hashes", type(uploads_router._hashes)())
+    a, b, c = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    for upload_id in (a, b, c):
+        uploads_router._remember_hash(upload_id, 1, hashlib.sha256(b"x"))
+    assert list(uploads_router._hashes) == [b, c]
+    assert uploads_router._hasher_for(a, 1) is None  # evicted, mid-upload: untracked
+    assert uploads_router._hasher_for(b, 2) is None  # wrong offset
+    assert uploads_router._hasher_for(b, 1) is not None
+    assert uploads_router._hasher_for(a, 0) is not None  # offset 0 always starts fresh
+
+
+def test_failed_finalize_is_retried_with_an_empty_patch(
+    client: TestClient, user: Headers, monkeypatch
+) -> None:
+    data = os.urandom(100)
+    url = _create(client, user, len(data), filename="retry.bin")
+    real = uploads_router.ingest_file
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("database hiccup")
+
+    monkeypatch.setattr(uploads_router, "ingest_file", boom)
+    with pytest.raises(RuntimeError):
+        _patch(client, user, url, 0, data)
+    head = client.head(url, headers=user)
+    assert head.headers["Upload-Offset"] == str(len(data))
+    assert "Upload-Asset-Id" not in head.headers  # finished receiving, not finalized
+
+    monkeypatch.setattr(uploads_router, "ingest_file", real)
+    retry = _patch(client, user, url, len(data), b"")
+    assert retry.status_code == 204, retry.text
+    asset_id = retry.headers["Upload-Asset-Id"]
+    assert retry.headers["Upload-Duplicate"] == "false"
+    assert client.get(f"/api/assets/{asset_id}/original", headers=user).content == data
+
+
+def test_tombstone_lets_a_client_recover_the_asset_id(
+    client: TestClient, user: Headers, other: Headers
+) -> None:
+    data = os.urandom(64)
+    url = _create(client, user, len(data), filename="lost.bin")
+    asset_id = _patch(client, user, url, 0, data).headers["Upload-Asset-Id"]
+
+    head = client.head(url, headers={**user, **TUS})
+    assert head.status_code == 200
+    assert head.headers["Upload-Offset"] == str(len(data))
+    assert head.headers["Upload-Asset-Id"] == asset_id
+    assert client.head(url, headers=other).status_code == 404
+
+    # Re-sending the finishing PATCH is answered again, without data or a new asset.
+    again = _patch(client, user, url, len(data), b"")
+    assert again.status_code == 204
+    assert again.headers["Upload-Asset-Id"] == asset_id
+    assert _patch(client, user, url, 0, data).status_code == 409
+
+    # DELETE forgets the tombstone but keeps the asset.
+    assert client.delete(url, headers=user).status_code == 204
+    assert client.head(url, headers=user).status_code == 404
+    assert client.get(f"/api/assets/{asset_id}", headers=user).status_code == 200
+
+
+def test_tombstones_expire_and_follow_their_asset(
+    client: TestClient, user: Headers, run: Run
+) -> None:
+    urls = []
+    for name in ("t1.bin", "t2.bin"):
+        data = os.urandom(32)
+        url = _create(client, user, len(data), filename=name)
+        urls.append((url, _patch(client, user, url, 0, data).headers["Upload-Asset-Id"]))
+    (old_url, _), (kept_url, kept_asset) = urls
+
+    async def _age(upload_id: uuid.UUID, hours: int) -> None:
+        async with SessionLocal() as db:
+            await db.execute(
+                update(Upload)
+                .where(Upload.id == upload_id)
+                .values(updated_at=utcnow() - timedelta(hours=hours))
+            )
+            await db.commit()
+
+    run(_age, _upload_id(old_url), 25)
+    run(_age, _upload_id(kept_url), 23)
+    assert run(purge_uploads_job, {}) == 1
+    assert client.head(old_url, headers=user).status_code == 404
+    assert client.head(kept_url, headers=user).status_code == 200
+
+    # Purging the asset removes its tombstone too.
+    assert (
+        client.delete(f"/api/assets/{kept_asset}?permanent=true", headers=user).status_code == 204
+    )
+    assert client.head(kept_url, headers=user).status_code == 404

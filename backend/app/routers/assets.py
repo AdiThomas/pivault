@@ -4,9 +4,11 @@ from datetime import UTC, date, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.orm import InstrumentedAttribute
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import jobs, storage
 from app.deps import DB, CurrentUser
@@ -27,6 +29,54 @@ from app.schemas import (
 )
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
+UPLOAD_PATH = "/api/assets"
+
+
+class UploadSpaceGuardMiddleware:
+    """Free-space guard for plain multipart uploads (POST /api/assets).
+
+    FastAPI parses the whole multipart body before the route runs, so the route itself is too
+    late to refuse a file the disk cannot take. This sits in front: it answers 507 straight
+    away when Content-Length says the body will not fit, and while the body streams in it
+    re-checks free space every few MiB and aborts with 507 once it drops below the reserve.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] != "http"
+            or scope["method"] != "POST"
+            or scope["path"].rstrip("/") != UPLOAD_PATH
+        ):
+            await self.app(scope, receive, send)
+            return
+        length = Headers(scope=scope).get("content-length", "")
+        if length.isascii() and length.isdigit():
+            try:
+                storage.ensure_space(int(length))
+            except HTTPException as exc:
+                response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+                await response(scope, receive, send)
+                return
+
+        received = 0
+
+        async def guarded_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received >= storage.SPACE_CHECK_EVERY:
+                    received = 0
+                    # FastAPI re-raises an HTTPException from body parsing as is: a clean 507.
+                    storage.ensure_space(0)
+            return message
+
+        await self.app(scope, guarded_receive, send)
+
+
 trash_router = APIRouter(prefix="/api/trash", tags=["trash"])
 search_router = APIRouter(prefix="/api/search", tags=["search"])
 
@@ -185,6 +235,10 @@ async def bulk(body: BulkIn, user: CurrentUser, db: DB) -> BulkOut:
         asset = found.get(asset_id)
         if asset is None:  # includes other people's assets: never reveal they exist
             failed.append(BulkFailure(id=asset_id, reason="not_found"))
+            continue
+        if body.action == "purge" and asset.deleted_at is None:
+            # Purge is for emptying the trash: a stale selection must never wipe live photos.
+            failed.append(BulkFailure(id=asset_id, reason="not_in_trash"))
             continue
         if body.action == "delete":
             if asset.deleted_at is None:

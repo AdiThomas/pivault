@@ -82,6 +82,21 @@ check_ansible() {
   fi
 }
 
+# compose_secrets DOCKER_COMPOSE_ARGS... : secrets go only where they are used. Caddy faces the
+# network and gets PIVAULT_HOST only; the worker gets no JWT/admin secrets; postgres and redis
+# get no app settings; no service copies the whole .env in with env_file.
+compose_secrets() {
+  local cfg
+  cfg=$("$@" -f deploy/docker-compose.yml --profile monitoring config --format json) || return 1
+  jq -e '
+    (.services.caddy.environment | keys) == ["PIVAULT_HOST"]
+    and ([.services.worker.environment | keys[] | select(test("JWT|ADMIN"))] == [])
+    and ([.services.postgres, .services.redis | (.environment // {}) | keys[]
+          | select(startswith("PIVAULT_"))] == [])
+    and ([.services[] | select(has("env_file"))] == [])
+  ' <<<"$cfg" >/dev/null || { echo "a service gets environment it should not" >&2; return 1; }
+}
+
 check_compose() {
   if ! have docker || ! docker compose version >/dev/null 2>&1; then
     skip compose "docker compose not installed"
@@ -101,10 +116,15 @@ POSTGRES_PATH=/srv/pivault/postgres
 MONITORING_PATH=/srv/pivault/monitoring
 GRAFANA_PASSWORD=checkcheck
 EOF
-  local -a dc=(env "PIVAULT_ENV_FILE=$env_file" docker compose --project-directory deploy --env-file "$env_file")
+  local -a dc=(docker compose --project-directory deploy --env-file "$env_file")
   run compose-base "${dc[@]}" -f deploy/docker-compose.yml config -q
   run compose-dev "${dc[@]}" -f deploy/docker-compose.yml -f deploy/docker-compose.dev.yml config -q
   run compose-monitoring "${dc[@]}" -f deploy/docker-compose.yml --profile monitoring config -q
+  if have jq; then
+    run compose-secrets compose_secrets "${dc[@]}"
+  else
+    skip compose-secrets "jq not installed"
+  fi
   rm -f "$env_file"
 }
 
